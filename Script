@@ -81,6 +81,45 @@ ENV.NexusCleanup = function()
 	return wasRunning
 end
 
+-- AUTO SAVE: remembers what you type and choose
+;(function()
+	local store = { file = "NEXUS_autosave.json", data = { values = {} }, controls = {} }
+	ENV.NexusStore = store
+	local HttpService = game:GetService("HttpService")
+	pcall(function() store.data = HttpService:JSONDecode(readfile(store.file)) end)
+	store.data.values = store.data.values or {}
+
+	-- things that start an action, or lists that change every game
+	local skip = {}
+	for _, name in ipairs({ "Player", "Recent prompts", "Say again", "Saved", "Tool", "Spectate",
+		"Follow 15 studs below", "Record", "Enable flight", "Takeoff", "Hover", "Forward", "Land",
+		"Watch + tool on them (only you see it)", "Walk follow (others see it)", "Freeze my animations",
+		"Lock to the Body spot above" }) do
+		skip[name] = true
+	end
+
+	local createTab = Window.CreateTab
+	Window.CreateTab = function(self, tabName, ...)
+		local tab = createTab(self, tabName, ...)
+		for _, method in ipairs({ "AddTextBox", "AddSlider", "AddToggle", "AddDropdown" }) do
+			local add = tab[method]
+			tab[method] = function(owner, options)
+				if skip[options.Name] then return add(owner, options) end
+				local key = tostring(tabName) .. "/" .. tostring(options.Name)
+				local original = options.Callback
+				options.Callback = function(value, ...)
+					store.data.values[key] = value
+					if original then return original(value, ...) end
+				end
+				local element = add(owner, options)
+				table.insert(store.controls, { key = key, element = element, callback = original })
+				return element
+			end
+		end
+		return tab
+	end
+end)()
+
 local function notify(title, content, kind)
 	Library:Notify({ Title = title, Content = content, Type = kind or "Info", Duration = 3 })
 end
@@ -1592,9 +1631,17 @@ local function openEditor()
 		table.insert(frameList, e.index, { spot = e.spot, offset = editorOffset() })
 		showFrames() showEdit()
 	end }, { "Save", function()
-		if not frameList[e.index] then notify("Editor", "Add a frame first.", "Warning") return end
+		if not frameList[e.index] then
+			e.index = #frameList + 1
+		end
 		frameList[e.index] = { spot = e.spot, offset = editorOffset() }
-		notify("Editor", "Frame " .. e.index .. " saved.", "Success")
+		showFrames() showEdit()
+		if #frameList >= 2 then
+			task.spawn(preview)
+			notify("Editor", "Saved. Playing animation.", "Success")
+		else
+			notify("Editor", "Saved. Press Add for a second frame to animate.")
+		end
 	end }, { "Delete", function()
 		if not table.remove(frameList, e.index) then return end
 		e.index = math.min(e.index, #frameList)
@@ -1626,7 +1673,7 @@ onCleanup(closeEditor)
 -- in its own function so it does not use up the script's local limit
 --========================================================
 ;(function()
-	local frozen, autoFreeze = false, true
+	local frozen, autoFreeze = false, false
 	local animateScript, freezeToggle
 
 	-- stops idle, walk and tool poses; you can still move
@@ -1776,7 +1823,7 @@ onCleanup(closeEditor)
 
 	QuickTab:AddSection("Control pad")
 	QuickTab:AddToggle({ Name = "Show control pad", Default = true, Callback = function(v) gui.Enabled = v end })
-	QuickTab:AddToggle({ Name = "Auto freeze on generated tool", Default = true,
+	QuickTab:AddToggle({ Name = "Auto freeze on generated tool", Default = false,
 		Callback = function(v) autoFreeze = v end })
 	freezeToggle = QuickTab:AddToggle({ Name = "Freeze my animations", Flag = "__freeze", Callback = setFreeze })
 	for _, key in ipairs({
@@ -2116,6 +2163,154 @@ end)()
 end)()
 
 --========================================================
+-- TOOL LOCK (animations keep playing) and JARVIS (beta)
+--========================================================
+;(function()
+	local lock -- { tool, spot, weld, original }
+	local lockToggle, chosen
+
+	local function unlock()
+		if lock and lock.weld and lock.weld.Parent then lock.weld.C1 = lock.original end
+		lock = nil
+	end
+
+	local function attach(tool, where)
+		unlock()
+		local h = getHumanoid()
+		if not (h and tool and tool.Parent and tool:FindFirstChild("Handle")) then
+			notify("Tool lock", "Choose a tool with a Handle.", "Warning")
+			return false
+		end
+		if tool.Parent ~= LocalPlayer.Character then
+			h:UnequipTools()
+			h:EquipTool(tool)
+		end
+		lock = { tool = tool, spot = where }
+		return true
+	end
+
+	-- counters the arm movement every frame, so nothing needs freezing
+	keep(RunService.Heartbeat, function()
+		if not lock or editor or placing then return end
+		local character = LocalPlayer.Character
+		if not character or lock.tool.Parent ~= character then return end
+		local hand = character:FindFirstChild("RightHand") or character:FindFirstChild("Right Arm")
+		local weld = hand and hand:FindFirstChild("RightGrip")
+		local part
+		for _, name in ipairs(spots[lock.spot]) do part = part or character:FindFirstChild(name) end
+		if not (weld and part) then return end
+		if lock.weld ~= weld then lock.weld, lock.original = weld, weld.C1 end
+		local offset = CFrame.new(move[1], move[2] + (lock.spot == "Head" and 1.5 or 0),
+			move[3] + (lock.spot == "Back" and 1 or 0))
+			* CFrame.Angles(math.rad(turn[1]), math.rad(turn[2]), math.rad(turn[3]))
+		weld.C1 = (part.CFrame * offset):ToObjectSpace(hand.CFrame * weld.C0)
+	end)
+
+	local function toolNames()
+		local out = {}
+		for tool in pairs(toolSet()) do
+			if not table.find(out, tool.Name) then table.insert(out, tool.Name) end
+		end
+		table.sort(out)
+		return out
+	end
+	local function findTool(name)
+		for tool in pairs(toolSet()) do
+			if tool.Name == name then return tool end
+		end
+	end
+
+	ToolTab:AddSection("Lock a tool to your body (animations keep playing)")
+	local toolList = ToolTab:AddDropdown({ Name = "Tool", Flag = "__lockTool", Options = toolNames(),
+		Callback = function(v) chosen = v end })
+	ToolTab:AddButton({ Name = "Refresh tool list", Callback = function() toolList:Refresh(toolNames(), true) end })
+	lockToggle = ToolTab:AddToggle({ Name = "Lock to the Body spot above", Flag = "__lock", Callback = function(v)
+		if not v then unlock() return end
+		if not attach(findTool(chosen), spot) then lockToggle:Set(false, true) end
+	end })
+
+	-- JARVIS
+	local enabled, others, working = false, false, false
+	local awaiting, lastUse, seenAt = {}, {}, {}
+	local spoken = { { "left hand", "Left hand" }, { "right hand", "Right hand" }, { "left foot", "Left foot" },
+		{ "right foot", "Right foot" }, { "head", "Head" }, { "back", "Back" }, { "torso", "Torso" },
+		{ "chest", "Torso" } }
+
+	local function make_item(request)
+		if working then speak("One moment please, I am still working on the last one.") return end
+		local where = "Right hand"
+		for _, pair in ipairs(spoken) do
+			local first, last = request:lower():find("%s+on%s+my%s+" .. pair[1])
+			if first then
+				where = pair[2]
+				request = request:sub(1, first - 1) .. request:sub(last + 1)
+				break
+			end
+		end
+		local prompt, sizeText = request:match("^(.-)%s+%-%s+(.+)$")
+		local x, y, z = parseSize(sizeText or "")
+		if not (x and y and z) then x, y, z = gen.x, gen.y, gen.z end
+		prompt = trim(prompt or request)
+		if prompt == "" then speak("What would you like me to make?") return end
+		working = true
+		local before = toolSet()
+		if generate(prompt, x, y, z) then
+			speak("Right away. Making " .. prompt .. ".")
+			local found, deadline = nil, os.clock() + 25
+			while alive and not found and os.clock() < deadline do
+				task.wait(0.2)
+				for tool in pairs(toolSet()) do
+					if not before[tool] then found = tool break end
+				end
+			end
+			if found and attach(found, where) then
+				lockToggle:Set(true, true)
+				speak("All done. Enjoy.")
+			elseif not found then
+				speak("Sorry, it did not arrive. Please try again.")
+			end
+		end
+		working = false
+	end
+
+	local baseChat = handleChat
+	handleChat = function(message, sender)
+		baseChat(message, sender)
+		if not (alive and enabled and sender and typeof(message) == "string") then return end
+		if sender ~= LocalPlayer and not (others and access[sender.UserId]) then return end
+		local text = trim(message)
+		if text:sub(1, 1) == "/" then return end
+		local id, now = sender.UserId, os.clock()
+		if seenAt[id .. text] and now - seenAt[id .. text] < 1.5 then return end
+		seenAt[id .. text] = now
+
+		local lower = text:lower()
+		local called = lower:find("%f[%a]jarvis%f[%A]") ~= nil
+		if not called and not (awaiting[id] and now < awaiting[id]) then return end
+		local first, last = lower:find("%f[%a]make me%f[%A]")
+		if not first then
+			if called then
+				awaiting[id] = now + 30
+				task.spawn(speak, "Yes, " .. sender.DisplayName .. "? What can I make for you?")
+			end
+			return
+		end
+		if sender ~= LocalPlayer and now - (lastUse[id] or -math.huge) < 15 then return end
+		lastUse[id], awaiting[id] = now, nil
+		task.spawn(make_item, trim(text:sub(last + 1)))
+	end
+
+	PlayerTab:AddSection("Jarvis (beta)")
+	PlayerTab:AddToggle({ Name = "Jarvis", Flag = "__jarvis", Callback = function(v) enabled = v end })
+	PlayerTab:AddToggle({ Name = "Let players with access use Jarvis", Flag = "__jarvisOthers",
+		Callback = function(v) others = v end })
+	PlayerTab:AddLabel('Type: "Jarvis make me a crown on my head"')
+
+	keep(LocalPlayer.CharacterAdded, function() lock, working = nil, false lockToggle:Set(false, true) end)
+	onCleanup(unlock)
+end)()
+
+--========================================================
 -- START
 --========================================================
 local Settings = Window:CreateConfigTab("Settings")
@@ -2125,4 +2320,57 @@ Settings:AddButton({ Name = "Close NEXUS", Confirm = "Close NEXUS and undo its c
 
 refreshBoard()
 if restoreSession then Library:LoadConfig("session") else Library:LoadAutoload() end
+-- restore what was saved, then keep saving
+;(function()
+	local store = ENV.NexusStore
+	local HttpService = game:GetService("HttpService")
+	pcall(function() Library:LoadConfig("auto") end) -- keybinds and library settings
+
+	for _, control in ipairs(store.controls) do
+		local value = store.data.values[control.key]
+		if value ~= nil then
+			pcall(function() control.element:Set(value, true) end)
+			if control.callback then pcall(control.callback, value) end
+		end
+	end
+
+	for _, saved in ipairs(store.data.frames or {}) do
+		table.insert(frameList, { spot = saved.spot, offset = CFrame.new(table.unpack(saved.offset)) })
+	end
+	showFrames()
+	for _, label in ipairs(store.data.history or {}) do
+		local entry = store.data.entries and store.data.entries[label]
+		if entry and not historyByLabel[label] then
+			table.insert(history, label)
+			historyByLabel[label] = entry
+		end
+	end
+	historyDropdown:Refresh(history, true)
+	for _, phrase in ipairs(store.data.phrases or {}) do table.insert(phrases, phrase) end
+	phraseDropdown:Refresh(phrases, true)
+
+	local last = ""
+	local function save()
+		store.data.frames = {}
+		for _, frame in ipairs(frameList) do
+			table.insert(store.data.frames, { spot = frame.spot, offset = { frame.offset:GetComponents() } })
+		end
+		store.data.history, store.data.entries, store.data.phrases = history, historyByLabel, phrases
+		pcall(function()
+			local text = HttpService:JSONEncode(store.data)
+			if text ~= last then
+				writefile(store.file, text)
+				last = text
+			end
+		end)
+		pcall(function() Library:SaveConfig("auto") end)
+	end
+	task.spawn(function()
+		while alive do
+			task.wait(3)
+			if alive then save() end
+		end
+	end)
+	onCleanup(save)
+end)()
 notify("NEXUS v3 loaded", "Press Q to hide the window.", "Success")
