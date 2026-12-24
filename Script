@@ -1,0 +1,2128 @@
+--========================================================
+-- NEXUS v8  |  built on LiquidGlass v3
+-- B: quick mode
+-- Q: hide UI | V: spectate | T: record | Y: rewind
+-- F: fly / land (W forward) | R: TTS menu
+-- All keys can be rebound in the UI.
+--========================================================
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TextChatService = game:GetService("TextChatService")
+local StarterGui = game:GetService("StarterGui")
+local TweenService = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
+local TeleportService = game:GetService("TeleportService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local ENV = (getgenv and getgenv()) or _G
+-- re-running removes the old copy, undoes its changes, then restores your settings
+local restoreSession = false
+if ENV.NexusCleanup then
+	local ok, wasRunning = pcall(ENV.NexusCleanup)
+	restoreSession = ok and wasRunning == true
+	task.wait(0.6) -- let the old window finish closing
+end
+-- leftovers from older versions or a run that crashed
+for _, name in ipairs({ "NEXUS_TTS", "NEXUS_TTS_MiniMenu", "NEXUS_Quick", "NEXUS_Leaderboard",
+	"NEXUS_CustomLeaderboard", "NEXUS_Pad", "NEXUS_PerformanceHUD", "NEXUS_Editor" }) do
+	local old = PlayerGui:FindFirstChild(name)
+	while old do
+		old:Destroy()
+		old = PlayerGui:FindFirstChild(name)
+	end
+end
+
+local Library = loadstring(game:HttpGet(
+	"https://raw.githubusercontent.com/soundedits82-svg/Ui-Libray---LDG/refs/heads/main/Raw%20code%20for%20link"
+))()
+Library.Folder = "NEXUS"
+
+local PURPLE = Color3.fromRGB(150, 90, 255)
+local nexusTheme = table.clone(Library.Themes.Dark)
+nexusTheme.Glass, nexusTheme.GlassT = Color3.fromRGB(17, 15, 30), 0.28
+nexusTheme.Accent, nexusTheme.Accent2 = PURPLE, Color3.fromRGB(90, 40, 190)
+Library.Themes.Nexus = nexusTheme
+
+--========================================================
+-- LIFECYCLE
+--========================================================
+local alive = true
+local connections, cleanups = {}, {}
+local function keep(signal, fn)
+	local c = signal:Connect(fn)
+	table.insert(connections, c)
+	return c
+end
+local function onCleanup(fn) table.insert(cleanups, fn) end
+local function cleanup()
+	if not alive then return end
+	alive = false
+	for i = #cleanups, 1, -1 do pcall(cleanups[i]) end
+	for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+	table.clear(connections)
+end
+
+local Window = Library:CreateWindow({
+	Title = "NEXUS", Subtitle = "Control panel", Theme = "Nexus",
+	Size = UDim2.fromOffset(600, 460), ScreenBlur = true, BlurSize = 12,
+	ToggleKey = Enum.KeyCode.Q, OnClose = cleanup,
+})
+ENV.NexusCleanup = function()
+	local wasRunning = alive
+	if wasRunning then Library:SaveConfig("session") end
+	cleanup()
+	Window:Destroy()
+	Library:DestroyAll()
+	return wasRunning
+end
+
+local function notify(title, content, kind)
+	Library:Notify({ Title = title, Content = content, Type = kind or "Info", Duration = 3 })
+end
+
+--========================================================
+-- HELPERS
+--========================================================
+local function getHumanoid(player)
+	local character = (player or LocalPlayer).Character
+	return character and character:FindFirstChildOfClass("Humanoid")
+end
+local function getRoot(player)
+	local character = (player or LocalPlayer).Character
+	return character and character:FindFirstChild("HumanoidRootPart")
+end
+local function getAnimator()
+	local humanoid = getHumanoid()
+	if not humanoid then return nil end
+	return humanoid:FindFirstChildOfClass("Animator") or Instance.new("Animator", humanoid)
+end
+local function playerNames()
+	local names = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LocalPlayer then table.insert(names, p.Name) end
+	end
+	table.sort(names)
+	return names
+end
+local function trim(s) return (tostring(s):match("^%s*(.-)%s*$")) end
+
+local playerDropdowns = {}
+local function playerDropdown(tab, name, flag, callback)
+	local dd = tab:AddDropdown({ Name = name, Flag = flag, Options = playerNames(), Callback = function(v)
+		local p = v and Players:FindFirstChild(v)
+		if p then callback(p) end
+	end })
+	table.insert(playerDropdowns, dd)
+	return dd
+end
+local function refreshPlayers()
+	for _, dd in ipairs(playerDropdowns) do dd:Refresh(playerNames(), true) end
+end
+
+local MainTab = Window:CreateTab("Main")
+local PlayerTab = Window:CreateTab("Player")
+local AccessTab = Window:CreateTab("Access")
+local ReverseTab = Window:CreateTab("Reverse Time")
+local FlightTab = Window:CreateTab("Flight")
+local TTSTab = Window:CreateTab("TTS")
+local VisualsTab = Window:CreateTab("Visuals")
+local ServerTab = Window:CreateTab("Server")
+local ScriptsTab = Window:CreateTab("Scripts")
+
+--========================================================
+-- GENERATOR (with history)
+--========================================================
+local gen = { prompt = "Loki", x = 4, y = 2, z = 2 }
+local history, historyDropdown, historyByLabel = {}, nil, {}
+
+ENV.NexusPad = { lastGenerated = -math.huge, editorFromPad = false }
+
+local function generate(prompt, x, y, z)
+	prompt, x, y, z = trim(prompt or ""), tonumber(x), tonumber(y), tonumber(z)
+	if prompt == "" then notify("Generator", "Enter a prompt first.", "Warning") return false end
+	if not (x and y and z) or x <= 0 or y <= 0 or z <= 0 then
+		notify("Generator", "Every size value must be above zero.", "Warning")
+		return false
+	end
+	local event = ReplicatedStorage:FindFirstChild("event_generation")
+	if not (event and event:IsA("RemoteEvent")) then
+		notify("Generator", "This game has no event_generation remote.", "Error")
+		return false
+	end
+	local ok, err = pcall(function() event:FireServer(prompt, Vector3.new(x, y, z)) end)
+	if not ok then notify("Generator", tostring(err), "Error") return false end
+	ENV.NexusPad.lastGenerated = os.clock()
+
+	local label = string.format("%s (%g, %g, %g)", prompt, x, y, z)
+	if not historyByLabel[label] then
+		table.insert(history, 1, label)
+		historyByLabel[label] = { prompt, x, y, z }
+		if #history > 15 then historyByLabel[table.remove(history)] = nil end
+		historyDropdown:Refresh(history, true)
+	end
+	notify("Generator", "Request sent: " .. prompt, "Success")
+	return true
+end
+
+MainTab:AddSection("Generator")
+local promptBox = MainTab:AddTextBox({ Name = "Prompt", Default = gen.prompt,
+	Callback = function(v) gen.prompt = v end })
+local sizeBoxes = {}
+for _, axis in ipairs({ "x", "y", "z" }) do
+	sizeBoxes[axis] = MainTab:AddTextBox({ Name = "Size " .. axis:upper(), Numeric = true, Default = gen[axis],
+		Callback = function(v) gen[axis] = v end })
+end
+MainTab:AddButton({ Name = "Generate", Callback = function() generate(gen.prompt, gen.x, gen.y, gen.z) end })
+historyDropdown = MainTab:AddDropdown({ Name = "Recent prompts", Flag = "__history", Options = history,
+	Callback = function(label)
+		local h = label and historyByLabel[label]
+		if not h then return end
+		promptBox:Set(h[1])
+		sizeBoxes.x:Set(h[2])
+		sizeBoxes.y:Set(h[3])
+		sizeBoxes.z:Set(h[4])
+	end })
+MainTab:AddLabel("Chat command: /generate Prompt - Size")
+
+--========================================================
+-- CHARACTER
+-- Only values you change are applied, so game defaults survive.
+--========================================================
+local overrides, defaults = {}, {}
+local function captureDefaults(h)
+	defaults = { HipHeight = h.HipHeight, WalkSpeed = h.WalkSpeed, JumpPower = h.JumpPower, UseJumpPower = h.UseJumpPower }
+end
+local function applyOverrides()
+	local h = getHumanoid()
+	if not h then return end
+	if overrides.JumpPower then h.UseJumpPower = true end
+	for property, value in pairs(overrides) do h[property] = value end
+end
+if getHumanoid() then captureDefaults(getHumanoid()) end
+keep(LocalPlayer.CharacterAdded, function(character)
+	local h = character:WaitForChild("Humanoid", 10)
+	if not h then return end
+	task.wait(0.25)
+	captureDefaults(h)
+	applyOverrides()
+end)
+
+PlayerTab:AddSection("Movement")
+local sliders = {}
+local function characterSlider(property, name, min, max, fallback)
+	sliders[property] = PlayerTab:AddSlider({ Name = name, Min = min, Max = max,
+		Default = defaults[property] or fallback,
+		Callback = function(v) overrides[property] = v applyOverrides() end })
+end
+characterSlider("WalkSpeed", "Walk speed", 0, 670, 16)
+characterSlider("HipHeight", "Hip height", 0, 300, 2)
+characterSlider("JumpPower", "Jump power", 25, 200, 50)
+
+local infiniteJump = false
+PlayerTab:AddToggle({ Name = "Infinite jump", Callback = function(v) infiniteJump = v end })
+keep(UserInputService.JumpRequest, function()
+	local h = getHumanoid()
+	if infiniteJump and h and h.Health > 0 then h:ChangeState(Enum.HumanoidStateType.Jumping) end
+end)
+
+local noclip, collisions = false, {}
+local function restoreCollisions()
+	for part, old in pairs(collisions) do
+		if part.Parent then part.CanCollide = old end
+	end
+	table.clear(collisions)
+end
+local function disableCollisions()
+	local character = LocalPlayer.Character
+	if not character then return end
+	for _, part in ipairs(character:GetDescendants()) do
+		if part:IsA("BasePart") then
+			if collisions[part] == nil then collisions[part] = part.CanCollide end
+			part.CanCollide = false
+		end
+	end
+end
+local following = false
+PlayerTab:AddToggle({ Name = "Noclip", Callback = function(v)
+	noclip = v
+	if not v and not following then restoreCollisions() end
+end })
+keep(RunService.Stepped, function() if noclip or following then disableCollisions() end end)
+onCleanup(function() noclip, following = false, false restoreCollisions() end)
+
+local camera = workspace.CurrentCamera
+local defaultFOV = camera.FieldOfView
+PlayerTab:AddSlider({ Name = "Field of view", Min = 50, Max = 120, Default = defaultFOV,
+	Callback = function(v) workspace.CurrentCamera.FieldOfView = v end })
+onCleanup(function() workspace.CurrentCamera.FieldOfView = defaultFOV end)
+
+local function resetMovement()
+	table.clear(overrides)
+	local h = getHumanoid()
+	for property, value in pairs(defaults) do
+		if h then h[property] = value end
+		if sliders[property] then sliders[property]:Set(value, true) end
+	end
+	workspace.CurrentCamera.FieldOfView = defaultFOV
+end
+PlayerTab:AddButton({ Name = "Reset movement and camera", Callback = function()
+	resetMovement()
+	notify("Player", "Values reset.", "Success")
+end })
+PlayerTab:AddButton({ Name = "Respawn character", Confirm = true, Callback = function()
+	local h = getHumanoid()
+	if h then h.Health = 0 end
+end })
+onCleanup(resetMovement)
+
+--========================================================
+-- SPECTATE AND FOLLOW
+--========================================================
+local selected, spectating = nil, false
+local followTarget, followReturn
+local spectateToggle, followToggle
+
+local function resetCamera()
+	local h = getHumanoid()
+	if h then workspace.CurrentCamera.CameraSubject = h end
+end
+local function stopFollow(teleportBack)
+	if not following then return end
+	following = false
+	local root = getRoot()
+	if root and teleportBack and followReturn then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.CFrame = followReturn
+	end
+	if not noclip then restoreCollisions() end
+	resetCamera()
+	followToggle:Set(false, true)
+end
+
+PlayerTab:AddSection("Watch and follow")
+playerDropdown(PlayerTab, "Player", "__target", function(p)
+	if following then stopFollow(true) end
+	selected = p
+end)
+spectateToggle = PlayerTab:AddToggle({ Name = "Spectate", Flag = "__spectate", Callback = function(v)
+	if v and not (selected and getHumanoid(selected)) then
+		notify("Spectate", "Select a player who has spawned.", "Warning")
+		spectateToggle:Set(false, true)
+		return
+	end
+	spectating = v
+	if not v and not following then resetCamera() end
+end })
+PlayerTab:AddKeybind({ Name = "Spectate key", Default = Enum.KeyCode.V,
+	Callback = function() spectateToggle:Set(not spectateToggle:Get()) end })
+followToggle = PlayerTab:AddToggle({ Name = "Follow 15 studs below", Flag = "__follow", Callback = function(v)
+	if not v then stopFollow(true) return end
+	local root = getRoot()
+	if not (selected and getRoot(selected) and root) then
+		notify("Follow", "Select a player who has spawned.", "Warning")
+		followToggle:Set(false, true)
+		return
+	end
+	followTarget, followReturn, following = selected, root.CFrame, true
+end })
+keep(RunService.Heartbeat, function()
+	if following then
+		local root, target = getRoot(), followTarget.Parent and getRoot(followTarget)
+		if not (root and target) then stopFollow(true) return end
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.CFrame = target.CFrame * CFrame.new(0, -15, 0)
+	end
+	local watch = (following and followTarget) or (spectating and selected)
+	local h = watch and getHumanoid(watch)
+	if h and workspace.CurrentCamera.CameraSubject ~= h then workspace.CurrentCamera.CameraSubject = h end
+end)
+keep(LocalPlayer.CharacterAdded, function() table.clear(collisions) stopFollow(false) end)
+onCleanup(function()
+	stopFollow(true)
+	spectating = false
+	resetCamera()
+end)
+
+--========================================================
+-- ACCESS CONTROL (multiple players, queue, cooldown)
+--========================================================
+local access, queue, lastRequest = {}, {}, {}
+local busy, requester = false, nil
+local followDistance, stayStill, cooldown = 25, false, 10
+local accessTarget, accessLabel, queueLabel
+
+local function sendChat(text)
+	local ok = pcall(function()
+		local channels = TextChatService:FindFirstChild("TextChannels")
+		local channel = channels and (channels:FindFirstChild("RBXGeneral") or channels:GetChildren()[1])
+		if channel then
+			channel:SendAsync(text)
+		else
+			ReplicatedStorage.DefaultChatSystemChatEvents.SayMessageRequest:FireServer(text, "All")
+		end
+	end)
+	if not ok then notify("Chat", "Could not send a chat message here.", "Warning") end
+end
+
+local function updateAccessLabels()
+	local names = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if access[p.UserId] then table.insert(names, p.Name) end
+	end
+	accessLabel:Set("Has access: " .. (#names > 0 and table.concat(names, ", ") or "nobody"))
+	queueLabel:Set("Requests waiting: " .. #queue)
+end
+
+local function stopPositioning()
+	requester = nil
+	local h = getHumanoid()
+	if h then h.AutoRotate = true end
+end
+
+local function setAccess(p, allowed)
+	if not p then notify("Access", "Select a player first.", "Warning") return end
+	if (access[p.UserId] == true) == allowed then return end
+	access[p.UserId] = allowed or nil
+	if not allowed then
+		if requester == p then stopPositioning() end
+		for i = #queue, 1, -1 do
+			if queue[i].player == p then table.remove(queue, i) end
+		end
+	end
+	sendChat(allowed
+		and ("NEXUS: @" .. p.Name .. " can now use /generate Prompt - Size")
+		or ("NEXUS: Generator access removed for @" .. p.Name))
+	updateAccessLabels()
+end
+
+local function toolSet()
+	local tools = {}
+	for _, container in ipairs({ LocalPlayer:FindFirstChildOfClass("Backpack"), LocalPlayer.Character }) do
+		for _, item in ipairs(container:GetChildren()) do
+			if item:IsA("Tool") then tools[item] = true end
+		end
+	end
+	return tools
+end
+
+local function processQueue()
+	if busy then return end
+	busy = true
+	while alive and #queue > 0 do
+		local job = table.remove(queue, 1)
+		updateAccessLabels()
+		local p = job.player
+		if p.Parent and access[p.UserId] then
+			local before = toolSet()
+			if generate(job.prompt, job.x, job.y, job.z) then
+				local found, deadline = nil, os.clock() + 15
+				while alive and not found and os.clock() < deadline do
+					task.wait(0.2)
+					for tool in pairs(toolSet()) do
+						if not before[tool] then found = tool break end
+					end
+				end
+				if found and alive and access[p.UserId] then
+					local h = getHumanoid()
+					if h then h:EquipTool(found) end
+					requester = p
+					sendChat("NEXUS: Your tool is ready, @" .. p.Name)
+				elseif alive and not found then
+					sendChat("NEXUS: No tool appeared for @" .. p.Name .. ". Please try again.")
+				end
+			end
+		end
+	end
+	busy = false
+end
+
+local function parseSize(text)
+	text = trim(text)
+	local a, b, c = text:match("^([%d%.]+)%s*[,xX]%s*([%d%.]+)%s*[,xX]%s*([%d%.]+)$")
+	if a then return tonumber(a), tonumber(b), tonumber(c) end
+	local n = tonumber(text)
+	return n, n, n
+end
+
+local seen = {}
+local function handleChat(message, sender)
+	if not (alive and sender and typeof(message) == "string") then return end
+	message = trim(message)
+	local key, now = sender.UserId .. "|" .. message, os.clock()
+	if seen[key] and now - seen[key] < 1.5 then return end -- several chat events report one message
+	seen[key] = now
+
+	local command, args = message:match("^/(%S+)%s*(.*)$")
+	if not command then return end
+	command = command:lower()
+	local own = sender == LocalPlayer
+	if command == "stop" then
+		if requester == sender then stopPositioning() end
+		return
+	end
+	if command ~= "generate" and command ~= "genarate" then return end
+	if not own and not access[sender.UserId] then return end
+
+	local prompt, sizeText = args:match("^(.-)%s+%-%s+(.+)$")
+	local x, y, z = parseSize(sizeText or "")
+	if not (prompt and x and y and z) or x <= 0 or y <= 0 or z <= 0 then
+		if own then notify("Chat generator", "Use /generate Prompt - Size", "Warning")
+		else sendChat("NEXUS: @" .. sender.Name .. ", use /generate Prompt - Size (example: Loki - 4,2,2)") end
+		return
+	end
+	if own then generate(prompt, x, y, z) return end
+
+	if now - (lastRequest[sender.UserId] or -math.huge) < cooldown or #queue >= 5 then
+		sendChat("NEXUS: @" .. sender.Name .. ", please wait before asking again.")
+		return
+	end
+	lastRequest[sender.UserId] = now
+	table.insert(queue, { player = sender, prompt = prompt, x = x, y = y, z = z })
+	updateAccessLabels()
+	sendChat("NEXUS: Request from @" .. sender.Name .. " is in the queue.")
+	task.spawn(processQueue)
+end
+
+AccessTab:AddSection("Permissions")
+playerDropdown(AccessTab, "Player", "__accessTarget", function(p) accessTarget = p end)
+AccessTab:AddButton({ Name = "Give access", Callback = function() setAccess(accessTarget, true) end })
+AccessTab:AddButton({ Name = "Remove access", Callback = function() setAccess(accessTarget, false) end })
+AccessTab:AddButton({ Name = "Remove everyone", Confirm = "Remove generator access from all players?",
+	Callback = function()
+		for _, p in ipairs(Players:GetPlayers()) do
+			if access[p.UserId] then setAccess(p, false) end
+		end
+	end })
+accessLabel = AccessTab:AddLabel("Has access: nobody")
+queueLabel = AccessTab:AddLabel("Requests waiting: 0")
+
+AccessTab:AddSection("Positioning near the requester")
+AccessTab:AddSlider({ Name = "Distance", Min = 20, Max = 30, Default = 25, Callback = function(v) followDistance = v end })
+AccessTab:AddSlider({ Name = "Cooldown per player", Min = 0, Max = 60, Default = 10, Suffix = "s",
+	Callback = function(v) cooldown = v end })
+AccessTab:AddToggle({ Name = "Stay still", Callback = function(v) stayStill = v end })
+AccessTab:AddButton({ Name = "Stop positioning", Callback = stopPositioning })
+
+local positionClock = 0
+keep(RunService.Heartbeat, function(dt)
+	positionClock += dt
+	if positionClock < 0.12 or not requester or following then return end
+	positionClock = 0
+	if not requester.Parent then stopPositioning() return end
+	local root, target, h = getRoot(), getRoot(requester), getHumanoid()
+	if not (root and target and h) then return end
+	local away = root.Position - target.Position
+	local direction = away.Magnitude > 0.1 and away.Unit or -target.CFrame.LookVector
+	if not stayStill and math.abs(away.Magnitude - followDistance) > 2.5 then
+		h:MoveTo(target.Position + direction * followDistance)
+	end
+	local look = Vector3.new(target.Position.X, root.Position.Y, target.Position.Z)
+	if (look - root.Position).Magnitude > 0.05 then
+		h.AutoRotate = false
+		root.CFrame = CFrame.lookAt(root.Position, look)
+	end
+end)
+onCleanup(function() table.clear(queue) stopPositioning() end)
+
+-- chat receivers
+local hooked = {}
+local function fromMessage(message)
+	local source = message.TextSource
+	local sender = source and Players:GetPlayerByUserId(source.UserId)
+	if sender then handleChat(message.Text, sender) end
+end
+local function hook(channel)
+	if channel:IsA("TextChannel") and not hooked[channel] then
+		hooked[channel] = true
+		keep(channel.MessageReceived, fromMessage)
+	end
+end
+local channels = TextChatService:FindFirstChild("TextChannels")
+if channels then
+	for _, c in ipairs(channels:GetChildren()) do hook(c) end
+	keep(channels.ChildAdded, hook)
+end
+pcall(function() keep(TextChatService.MessageReceived, fromMessage) end)
+local function hookLegacy(p)
+	keep(p.Chatted, function(message) handleChat(message, p) end)
+end
+for _, p in ipairs(Players:GetPlayers()) do hookLegacy(p) end
+
+--========================================================
+-- REVERSE TIME
+--========================================================
+local frames = {}
+local recording, rewinding = false, false
+local length, speed, RATE = 30, 1, 20
+local recordClock, playClock, index = 0, 0, 0
+local recordToggle
+local reverseStatus, reverseBar
+
+local function showReverse(text)
+	reverseStatus:Set(text)
+	reverseBar:Set(#frames / (length * RATE))
+end
+
+local function capture()
+	local root, h = getRoot(), getHumanoid()
+	if not (root and h) then return end
+	local frame = { cframe = root.CFrame, velocity = root.AssemblyLinearVelocity,
+		tool = LocalPlayer.Character:FindFirstChildOfClass("Tool"), animations = {} }
+	local animator = h:FindFirstChildOfClass("Animator")
+	for _, t in ipairs(animator and animator:GetPlayingAnimationTracks() or {}) do
+		if t.Animation then
+			table.insert(frame.animations, { animation = t.Animation, id = t.Animation.AnimationId,
+				time = t.TimePosition, speed = t.Speed })
+		end
+	end
+	table.insert(frames, frame)
+	while #frames > length * RATE do table.remove(frames, 1) end
+end
+
+local rewindTracks = {}
+local function apply(frame)
+	local root, h = getRoot(), getHumanoid()
+	if not (root and h) then return end
+	root.CFrame, root.AssemblyLinearVelocity = frame.cframe, frame.velocity
+	local tool = frame.tool
+	if tool and tool.Parent then
+		if tool.Parent == LocalPlayer:FindFirstChildOfClass("Backpack") then h:EquipTool(tool) end
+	else
+		h:UnequipTools()
+	end
+	local animator = getAnimator()
+	local wanted = {}
+	for _, a in ipairs(frame.animations) do
+		wanted[a.id] = true
+		local track = rewindTracks[a.id]
+		if not track then
+			track = animator:LoadAnimation(a.animation)
+			rewindTracks[a.id] = track
+		end
+		if not track.IsPlaying then track:Play(0) end
+		track:AdjustSpeed(0)
+		track.TimePosition = a.time
+	end
+	for id, track in pairs(rewindTracks) do
+		if not wanted[id] then track:Stop(0.05) end
+	end
+	-- stop the game's own animations so they do not blend over the replay
+	local ours = {}
+	for _, track in pairs(rewindTracks) do ours[track] = true end
+	for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+		if not ours[track] then track:Stop(0.05) end
+	end
+end
+
+local function stopRewind()
+	rewinding = false
+	for _, track in pairs(rewindTracks) do track:Stop(0.1) end
+	table.clear(rewindTracks)
+end
+
+local function setRecording(v)
+	if v then
+		stopRewind()
+		table.clear(frames)
+		showReverse("Recording")
+	elseif recording then
+		showReverse(string.format("Saved %.1f seconds", #frames / RATE))
+	end
+	recording = v
+end
+
+local function rewind()
+	if recording then notify("Reverse Time", "Stop recording first.", "Warning") return end
+	if #frames < 2 then notify("Reverse Time", "Record something first.", "Warning") return end
+	stopRewind()
+	rewinding, index, playClock = true, #frames, 0
+	showReverse("Rewinding")
+end
+
+keep(RunService.Heartbeat, function(dt)
+	if recording then
+		recordClock += dt
+		if recordClock >= 1 / RATE then
+			recordClock %= 1 / RATE
+			capture()
+			reverseBar:Set(#frames / (length * RATE))
+		end
+	elseif rewinding then
+		playClock += dt * RATE * speed
+		local steps = math.floor(playClock)
+		if steps < 1 then
+			local root, a, b = getRoot(), frames[index], frames[index - 1]
+			if root and a and b then root.CFrame = a.cframe:Lerp(b.cframe, playClock) end
+			return
+		end
+		playClock -= steps
+		index = math.max(1, index - steps)
+		if not getRoot() or not frames[index] then stopRewind() return end
+		apply(frames[index])
+		reverseBar:Set(index / (length * RATE))
+		if index == 1 then
+			stopRewind()
+			showReverse("Rewind finished")
+		end
+	end
+end)
+
+ReverseTab:AddSection("Recording")
+reverseStatus = ReverseTab:AddLabel("Nothing recorded")
+reverseBar = ReverseTab:AddProgressBar({ Name = "Buffer" })
+recordToggle = ReverseTab:AddToggle({ Name = "Record", Flag = "__record", Callback = setRecording })
+ReverseTab:AddKeybind({ Name = "Record key", Default = Enum.KeyCode.T,
+	Callback = function() recordToggle:Set(not recording) end })
+ReverseTab:AddKeybind({ Name = "Rewind key", Default = Enum.KeyCode.Y, Callback = rewind })
+ReverseTab:AddSlider({ Name = "Buffer length", Min = 5, Max = 60, Increment = 5, Default = 30, Suffix = "s",
+	Callback = function(v) length = v end })
+ReverseTab:AddSlider({ Name = "Rewind speed", Min = 0.25, Max = 3, Increment = 0.25, Default = 1, Suffix = "x",
+	Callback = function(v) speed = v end })
+ReverseTab:AddButton({ Name = "Rewind now", Callback = rewind })
+ReverseTab:AddButton({ Name = "Stop rewind", Callback = stopRewind })
+ReverseTab:AddButton({ Name = "Clear recording", Confirm = true, Callback = function()
+	if recording then return end
+	stopRewind()
+	table.clear(frames)
+	showReverse("Nothing recorded")
+end })
+ReverseTab:AddLabel("Client side only: others may not see it, and server actions cannot be undone.")
+keep(LocalPlayer.CharacterAdded, function()
+	stopRewind()
+	recordToggle:Set(false)
+end)
+onCleanup(function() recording = false stopRewind() end)
+
+--========================================================
+-- FLIGHT
+--========================================================
+local flight = { enabled = false, mode = "Off", speed = 110, height = 18, position = nil, track = nil }
+local animationIds, animationOptions = {}, { "None" }
+local slots = { Takeoff = "None", Hover = "None", Forward = "None", Land = "None" }
+local slotDropdowns = {}
+local flightToggle
+
+local function stopFlightAnimation()
+	if flight.track then flight.track:Stop(0.15) flight.track = nil end
+end
+local function playFlightAnimation(slot)
+	stopFlightAnimation()
+	local id, animator = animationIds[slots[slot]], getAnimator()
+	if not (id and animator) then return end
+	local animation = Instance.new("Animation")
+	animation.AnimationId = id
+	local ok, track = pcall(function() return animator:LoadAnimation(animation) end)
+	if not ok then return end
+	track.Priority = Enum.AnimationPriority.Action
+	track.Looped = slot == "Hover" or slot == "Forward"
+	track:Play(0.15)
+	flight.track = track
+end
+
+local function moveTo(target, time)
+	local root = getRoot()
+	root.Anchored = true
+	local tween = TweenService:Create(root, TweenInfo.new(time, Enum.EasingStyle.Quad), { CFrame = target })
+	tween:Play()
+	tween.Completed:Wait()
+	root.Anchored = false
+end
+
+local function land()
+	if flight.mode ~= "Hover" and flight.mode ~= "Forward" then return end
+	flight.mode = "Landing"
+	playFlightAnimation("Land")
+	local root, h = getRoot(), getHumanoid()
+	if root and h then
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { LocalPlayer.Character }
+		local hit = workspace:Raycast(root.Position, Vector3.new(0, -2000, 0), params)
+		if hit then
+			local y = hit.Position.Y + h.HipHeight + root.Size.Y / 2
+			moveTo(CFrame.new(root.Position.X, y, root.Position.Z) * root.CFrame.Rotation, 0.8)
+		end
+		h:ChangeState(Enum.HumanoidStateType.GettingUp)
+	end
+	flight.mode = "Off"
+	stopFlightAnimation()
+end
+
+local function takeoff()
+	local root = getRoot()
+	if not root then return end
+	flight.mode = "Takeoff"
+	playFlightAnimation("Takeoff")
+	moveTo(root.CFrame + Vector3.new(0, flight.height, 0), 1.1)
+	if flight.mode ~= "Takeoff" or not root.Parent then return end
+	if not flight.enabled then flight.mode = "Off" stopFlightAnimation() return end
+	flight.position, flight.mode = root.Position, "Hover"
+	playFlightAnimation("Hover")
+end
+
+keep(RunService.Heartbeat, function(dt)
+	if flight.mode ~= "Hover" and flight.mode ~= "Forward" then return end
+	local root = getRoot()
+	if not root then return end
+	local forward = UserInputService:IsKeyDown(Enum.KeyCode.W) and not UserInputService:GetFocusedTextBox()
+	local mode = forward and "Forward" or "Hover"
+	if mode ~= flight.mode then
+		flight.mode = mode
+		playFlightAnimation(mode)
+	end
+	root.AssemblyLinearVelocity = Vector3.zero
+	if forward then
+		local look = workspace.CurrentCamera.CFrame.LookVector
+		flight.momentum = (flight.momentum or 0) + (flight.speed - (flight.momentum or 0)) * (1 - math.exp(-6 * dt))
+		flight.position += look * flight.momentum * math.min(dt, 0.05)
+		root.CFrame = CFrame.lookAt(flight.position, flight.position + look)
+	else
+		flight.momentum = 0
+		root.CFrame = CFrame.new(flight.position) * root.CFrame.Rotation
+	end
+end)
+
+FlightTab:AddSection("Controls")
+flightToggle = FlightTab:AddToggle({ Name = "Enable flight", Flag = "__flight", Callback = function(v)
+	flight.enabled = v
+	if not v then task.spawn(land) end
+end })
+FlightTab:AddKeybind({ Name = "Take off or land", Default = Enum.KeyCode.F, Callback = function()
+	if not flight.enabled then return end
+	if flight.mode == "Off" then takeoff() else land() end
+end })
+FlightTab:AddSlider({ Name = "Forward speed", Min = 20, Max = 250, Increment = 5, Default = 110,
+	Callback = function(v) flight.speed = v end })
+FlightTab:AddSlider({ Name = "Takeoff height", Min = 5, Max = 60, Default = 18,
+	Callback = function(v) flight.height = v end })
+
+FlightTab:AddSection("Animations")
+FlightTab:AddLabel("Play an emote in game and it appears in these lists.")
+for _, slot in ipairs({ "Takeoff", "Hover", "Forward", "Land" }) do
+	slotDropdowns[slot] = FlightTab:AddDropdown({ Name = slot, Flag = "anim_" .. slot, Options = animationOptions,
+		Default = "None", Callback = function(v) slots[slot] = v or "None" end })
+end
+
+local function logAnimation(track)
+	local animation = track.Animation
+	if not animation or animation.AnimationId == "" then return end
+	for _, id in pairs(animationIds) do
+		if id == animation.AnimationId then return end
+	end
+	local label = animation.Name .. " | " .. animation.AnimationId
+	animationIds[label] = animation.AnimationId
+	table.insert(animationOptions, label)
+	for _, dd in pairs(slotDropdowns) do dd:Refresh(animationOptions, true) end
+end
+local logger
+local function startLogger()
+	if logger then logger:Disconnect() end
+	local animator = getAnimator()
+	if not animator then return end
+	logger = keep(animator.AnimationPlayed, logAnimation)
+	for _, t in ipairs(animator:GetPlayingAnimationTracks()) do logAnimation(t) end
+end
+startLogger()
+keep(LocalPlayer.CharacterAdded, function(character)
+	flight.mode, flight.track = "Off", nil
+	character:WaitForChild("Humanoid", 10)
+	task.wait(0.5)
+	startLogger()
+end)
+onCleanup(function()
+	flight.mode = "Off"
+	local root = getRoot()
+	if root then root.Anchored = false end
+	stopFlightAnimation()
+end)
+
+--========================================================
+-- TTS
+--========================================================
+local phrases, phraseDropdown, miniBox = {}, nil, nil
+
+local function speak(message)
+	message = trim(message or "")
+	if message == "" then notify("TTS", "Type something first.", "Warning") return false end
+	local ok = pcall(function() ReplicatedStorage.event_text_to_speech_dialog:FireServer(message) end)
+	if not ok then notify("TTS", "This game has no TTS remote.", "Error") return false end
+	if not table.find(phrases, message) then
+		table.insert(phrases, 1, message)
+		phrases[11] = nil
+		phraseDropdown:Refresh(phrases, true)
+	end
+	notify("TTS", "Sent.", "Success")
+	return true
+end
+
+local ttsGui = Instance.new("ScreenGui")
+ttsGui.Name, ttsGui.ResetOnSpawn, ttsGui.Enabled, ttsGui.Parent = "NEXUS_TTS", false, false, PlayerGui
+miniBox = Instance.new("TextBox")
+miniBox.AnchorPoint, miniBox.Position = Vector2.new(0.5, 0), UDim2.fromScale(0.5, 0.2)
+miniBox.Size, miniBox.ClearTextOnFocus, miniBox.Text = UDim2.fromOffset(360, 44), false, ""
+miniBox.PlaceholderText = "Type a message, then press Enter"
+miniBox.BackgroundColor3, miniBox.TextColor3 = Color3.fromRGB(20, 18, 32), Color3.new(1, 1, 1)
+miniBox.Font, miniBox.TextSize, miniBox.Parent = Enum.Font.GothamMedium, 14, ttsGui
+Instance.new("UICorner", miniBox).CornerRadius = UDim.new(0, 12)
+local miniStroke = Instance.new("UIStroke", miniBox)
+miniStroke.Color, miniStroke.ApplyStrokeMode = PURPLE, Enum.ApplyStrokeMode.Border
+keep(miniBox.FocusLost, function(enter)
+	if enter and speak(miniBox.Text) then miniBox.Text = "" end
+end)
+local function toggleMini()
+	ttsGui.Enabled = not ttsGui.Enabled
+	if ttsGui.Enabled then task.defer(function() miniBox:CaptureFocus() end) end
+end
+onCleanup(function() ttsGui:Destroy() end)
+
+TTSTab:AddSection("Text to speech")
+TTSTab:AddTextBox({ Name = "Message", Flag = "__tts", Callback = function(v) miniBox.Text = v end })
+TTSTab:AddButton({ Name = "Send message", Callback = function() speak(miniBox.Text) end })
+phraseDropdown = TTSTab:AddDropdown({ Name = "Say again", Flag = "__phrases", Options = phrases,
+	Callback = function(v) if v then miniBox.Text = v end end })
+TTSTab:AddButton({ Name = "Show or hide mini box", Callback = toggleMini })
+TTSTab:AddKeybind({ Name = "Mini menu key", Default = Enum.KeyCode.R, Callback = toggleMini })
+
+--========================================================
+-- VISUALS
+--========================================================
+local highlightsOn, highlights, savedLighting = false, {}, nil
+local function updateHighlights()
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LocalPlayer then
+			local h, character = highlights[p], p.Character
+			if h and (not highlightsOn or h.Parent ~= character) then h:Destroy() highlights[p] = nil end
+			if highlightsOn and character and not highlights[p] then
+				h = Instance.new("Highlight")
+				h.FillColor, h.FillTransparency, h.OutlineColor = PURPLE, 0.88, PURPLE
+				h.Parent = character
+				highlights[p] = h
+			end
+		end
+	end
+end
+local highlightClock = 0
+keep(RunService.Heartbeat, function(dt)
+	highlightClock += dt
+	if highlightsOn and highlightClock > 0.5 then highlightClock = 0 updateHighlights() end
+end)
+
+local function setFullbright(v)
+	if v and not savedLighting then
+		savedLighting = {}
+		for property, value in pairs({ Ambient = Color3.fromRGB(190, 190, 190), OutdoorAmbient = Color3.fromRGB(190, 190, 190),
+			Brightness = 3, ClockTime = 14, FogEnd = 100000 }) do
+			savedLighting[property] = Lighting[property]
+			Lighting[property] = value
+		end
+	elseif not v and savedLighting then
+		for property, value in pairs(savedLighting) do Lighting[property] = value end
+		savedLighting = nil
+	end
+end
+
+VisualsTab:AddSection("Visuals (only you see these)")
+VisualsTab:AddToggle({ Name = "Player highlights", Callback = function(v) highlightsOn = v updateHighlights() end })
+VisualsTab:AddToggle({ Name = "Fullbright", Callback = setFullbright })
+onCleanup(function() highlightsOn = false updateHighlights() setFullbright(false) end)
+
+--========================================================
+-- LEADERBOARD (draggable, collapsible)
+--========================================================
+pcall(function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, false) end)
+
+local function make(class, parent, props)
+	local inst = Instance.new(class)
+	for k, v in pairs(props) do inst[k] = v end
+	inst.Parent = parent
+	return inst
+end
+local boardGui = make("ScreenGui", PlayerGui, { Name = "NEXUS_Leaderboard", ResetOnSpawn = false, DisplayOrder = 20 })
+local board = make("Frame", boardGui, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -16, 0, 60),
+	Size = UDim2.fromOffset(240, 310), BackgroundColor3 = Color3.fromRGB(17, 15, 30), BackgroundTransparency = 0.12,
+	BorderSizePixel = 0, Active = true, Draggable = true, ClipsDescendants = true })
+make("UICorner", board, { CornerRadius = UDim.new(0, 14) })
+make("UIStroke", board, { Color = PURPLE, Transparency = 0.35 })
+local header = make("TextButton", board, { Size = UDim2.new(1, 0, 0, 40), BackgroundTransparency = 1,
+	Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = Color3.new(1, 1, 1), Text = "" })
+local rows = make("ScrollingFrame", board, { Position = UDim2.fromOffset(8, 42), Size = UDim2.new(1, -16, 1, -50),
+	BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y })
+make("UIListLayout", rows, { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder })
+local collapsed = false
+keep(header.MouseButton1Click, function()
+	collapsed = not collapsed
+	TweenService:Create(board, TweenInfo.new(0.3, Enum.EasingStyle.Quint),
+		{ Size = UDim2.fromOffset(240, collapsed and 40 or 310) }):Play()
+end)
+
+local function refreshBoard(leaving)
+	for _, child in ipairs(rows:GetChildren()) do
+		if child:IsA("Frame") then child:Destroy() end
+	end
+	local list = Players:GetPlayers()
+	local i = leaving and table.find(list, leaving)
+	if i then table.remove(list, i) end
+	table.sort(list, function(a, b)
+		if a == b then return false end
+		if a == LocalPlayer or b == LocalPlayer then return a == LocalPlayer end
+		return a.Name:lower() < b.Name:lower()
+	end)
+	header.Text = "NEXUS  (" .. #list .. " online)"
+	for order, p in ipairs(list) do
+		local row = make("Frame", rows, { LayoutOrder = order, Size = UDim2.new(1, -4, 0, 44),
+			BackgroundColor3 = p == LocalPlayer and PURPLE or Color3.new(1, 1, 1),
+			BackgroundTransparency = p == LocalPlayer and 0.7 or 0.92, BorderSizePixel = 0 })
+		make("UICorner", row, { CornerRadius = UDim.new(0, 9) })
+		local avatar = make("ImageLabel", row, { Position = UDim2.fromOffset(6, 5), Size = UDim2.fromOffset(34, 34),
+			BackgroundTransparency = 1, Image = "rbxthumb://type=AvatarHeadShot&id=" .. p.UserId .. "&w=100&h=100" })
+		make("UICorner", avatar, { CornerRadius = UDim.new(1, 0) })
+		for line, text in ipairs({ p.DisplayName, "@" .. p.Name }) do
+			make("TextLabel", row, { Position = UDim2.fromOffset(48, line == 1 and 6 or 23), Size = UDim2.new(1, -54, 0, 15),
+				BackgroundTransparency = 1, Text = text, TextSize = line == 1 and 12 or 10,
+				Font = line == 1 and Enum.Font.GothamBold or Enum.Font.Gotham,
+				TextColor3 = line == 1 and Color3.new(1, 1, 1) or Color3.fromRGB(175, 165, 200),
+				TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd })
+		end
+	end
+end
+onCleanup(function()
+	boardGui:Destroy()
+	pcall(function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, true) end)
+end)
+VisualsTab:AddToggle({ Name = "Custom leaderboard", Default = true, Callback = function(v)
+	boardGui.Enabled = v
+	pcall(function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, not v) end)
+end })
+
+keep(Players.PlayerAdded, function(p)
+	hookLegacy(p)
+	refreshPlayers()
+	refreshBoard()
+end)
+keep(Players.PlayerRemoving, function(p)
+	if following and followTarget == p then stopFollow(true) end
+	if selected == p then
+		selected, spectating = nil, false
+		spectateToggle:Set(false, true)
+		resetCamera()
+	end
+	if accessTarget == p then accessTarget = nil end
+	if requester == p then stopPositioning() end
+	access[p.UserId] = nil
+	refreshBoard(p)
+	task.defer(function() refreshPlayers() updateAccessLabels() end)
+end)
+
+--========================================================
+-- SERVER
+--========================================================
+local function copy(value)
+	local clip = setclipboard or toclipboard
+	if clip and pcall(clip, tostring(value)) then notify("Clipboard", "Copied.", "Success")
+	else notify("Clipboard", "Your executor cannot copy.", "Warning") end
+end
+ServerTab:AddSection("Server")
+local uptime = ServerTab:AddLabel("Session: 0m")
+ServerTab:AddLabel("Place ID: " .. tostring(game.PlaceId))
+ServerTab:AddButton({ Name = "Copy job ID", Callback = function() copy(game.JobId) end })
+ServerTab:AddButton({ Name = "Copy place ID", Callback = function() copy(game.PlaceId) end })
+ServerTab:AddButton({ Name = "Rejoin this server", Confirm = true, Callback = function()
+	TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
+end })
+ServerTab:AddButton({ Name = "Join another server", Confirm = true, Callback = function()
+	TeleportService:Teleport(game.PlaceId, LocalPlayer)
+end })
+local started = os.clock()
+Window:Watermark("NEXUS")
+task.spawn(function()
+	while alive do
+		local t = math.floor(os.clock() - started)
+		uptime:Set(string.format("Session: %dm %02ds", t // 60, t % 60))
+		task.wait(1)
+	end
+end)
+
+--========================================================
+-- EXTERNAL SCRIPTS
+--========================================================
+ScriptsTab:AddSection("External scripts")
+ScriptsTab:AddLabel("These download code that can change at any time. Only run what you trust.")
+for name, url in pairs({
+	Emotes = "https://raw.githubusercontent.com/7yd7/Hub/refs/heads/Branch/GUIS/Emotes.lua",
+	Kitty = "https://whimper.xyz/kitty",
+}) do
+	ScriptsTab:AddButton({ Name = "Run " .. name, Confirm = "Download and run " .. name .. " from " .. url .. "?",
+		Callback = function()
+			local ok, err = pcall(function() loadstring(game:HttpGet(url))() end)
+			notify(name, ok and "Started." or tostring(err), ok and "Success" or "Error")
+		end })
+end
+
+--========================================================
+-- EXTRAS: emotes, friend alerts, quick mode
+--========================================================
+local QuickTab = Window:CreateTab("Quick")
+
+-- animations on your own character normally show for other players too
+local emoteId, emoteSpeed, emoteTrack = "", 1, nil
+local function stopEmote()
+	if emoteTrack then emoteTrack:Stop(0.25) emoteTrack = nil end
+end
+local function playEmote()
+	stopEmote()
+	local id, animator = emoteId:match("%d+"), getAnimator()
+	if not (id and animator) then notify("Emote", "Enter an animation ID.", "Warning") return end
+	local animation = Instance.new("Animation")
+	animation.AnimationId = "rbxassetid://" .. id
+	local ok, track = pcall(function() return animator:LoadAnimation(animation) end)
+	if not ok then notify("Emote", "This game would not load that animation.", "Error") return end
+	track.Priority, track.Looped = Enum.AnimationPriority.Action, true
+	track:Play(0.25)
+	track:AdjustSpeed(emoteSpeed)
+	emoteTrack = track
+end
+QuickTab:AddSection("Emote player")
+QuickTab:AddTextBox({ Name = "Animation ID", Callback = function(v) emoteId = tostring(v) end })
+QuickTab:AddSlider({ Name = "Emote speed", Min = 0.25, Max = 3, Increment = 0.25, Default = 1, Suffix = "x",
+	Callback = function(v) emoteSpeed = v if emoteTrack then emoteTrack:AdjustSpeed(v) end end })
+QuickTab:AddButton({ Name = "Play emote", Callback = playEmote })
+QuickTab:AddButton({ Name = "Stop emote", Callback = stopEmote })
+onCleanup(stopEmote)
+
+local friendAlerts = true
+QuickTab:AddSection("Helpers")
+QuickTab:AddToggle({ Name = "Friend join alerts", Default = true, Callback = function(v) friendAlerts = v end })
+keep(Players.PlayerAdded, function(p)
+	local ok, friend = pcall(function() return LocalPlayer:IsFriendsWith(p.UserId) end)
+	if alive and friendAlerts and ok and friend then notify("Friend joined", p.DisplayName, "Success") end
+end)
+
+local function spectateNext()
+	local names = playerNames()
+	if #names == 0 then notify("Spectate", "Nobody else is here.", "Warning") return end
+	local i = selected and table.find(names, selected.Name) or 0
+	selected = Players:FindFirstChild(names[i % #names + 1])
+	spectateToggle:Set(true)
+	if selected then notify("Spectate", selected.DisplayName) end
+end
+
+-- quick mode: a small bar with the things you use most
+local quickGui = make("ScreenGui", PlayerGui, { Name = "NEXUS_Quick", ResetOnSpawn = false, Enabled = false, DisplayOrder = 30 })
+local bar = make("Frame", quickGui, { AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, 70),
+	Size = UDim2.fromOffset(0, 50), AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = Color3.fromRGB(17, 15, 30),
+	BackgroundTransparency = 0.15, BorderSizePixel = 0 })
+make("UICorner", bar, { CornerRadius = UDim.new(0, 16) })
+make("UIStroke", bar, { Color = PURPLE, Transparency = 0.3 })
+make("UIPadding", bar, { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 8) })
+make("UIListLayout", bar, { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6),
+	SortOrder = Enum.SortOrder.LayoutOrder })
+
+local quickOn = false
+local function setQuick(v)
+	quickOn = v
+	if v then quickGui.Enabled = true end
+	Window:SetVisible(not v)
+	TweenService:Create(bar, TweenInfo.new(0.35, Enum.EasingStyle.Back),
+		{ Position = UDim2.new(0.5, 0, 1, v and -90 or 70) }):Play()
+	if not v then task.delay(0.36, function() if not quickOn then quickGui.Enabled = false end end) end
+end
+
+local order = 0
+local function quickButton(text, callback)
+	order += 1
+	local b = make("TextButton", bar, { LayoutOrder = order, Size = UDim2.fromOffset(78, 34), Text = text,
+		Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = Color3.new(1, 1, 1), BackgroundColor3 = PURPLE,
+		BackgroundTransparency = 0.6, AutoButtonColor = false, BorderSizePixel = 0 })
+	make("UICorner", b, { CornerRadius = UDim.new(0, 10) })
+	local function fade(t) TweenService:Create(b, TweenInfo.new(0.15), { BackgroundTransparency = t }):Play() end
+	keep(b.MouseEnter, function() fade(0.2) end)
+	keep(b.MouseLeave, function() fade(0.6) end)
+	keep(b.MouseButton1Click, callback)
+end
+quickButton("Generate", function()
+	local last = history[1] and historyByLabel[history[1]]
+	if last then generate(table.unpack(last)) else generate(gen.prompt, gen.x, gen.y, gen.z) end
+end)
+quickButton("Say again", function()
+	if phrases[1] then speak(phrases[1]) else notify("TTS", "Send a message first.", "Warning") end
+end)
+quickButton("TTS box", toggleMini)
+quickButton("Watch next", spectateNext)
+quickButton("Stop watch", function() spectateToggle:Set(false) end)
+quickButton("Emote", function() if emoteTrack then stopEmote() else playEmote() end end)
+quickButton("Reset", resetMovement)
+quickButton("Full menu", function() setQuick(false) end)
+
+QuickTab:AddSection("Quick mode")
+QuickTab:AddButton({ Name = "Start quick mode", Callback = function() setQuick(true) end })
+QuickTab:AddKeybind({ Name = "Quick mode key", Default = Enum.KeyCode.B, Callback = function() setQuick(not quickOn) end })
+onCleanup(function() quickGui:Destroy() end)
+
+--========================================================
+-- TOOL PLACEMENT
+-- Changes the held tool's grip, then re-equips it so the server rebuilds the weld.
+--========================================================
+local ToolTab = Window:CreateTab("Tool Position")
+local spots = {
+	["Right hand"] = { "RightHand", "Right Arm" }, ["Left hand"] = { "LeftHand", "Left Arm" },
+	Head = { "Head" }, Torso = { "UpperTorso", "Torso" }, Back = { "UpperTorso", "Torso" },
+	["Right foot"] = { "RightFoot", "Right Leg" }, ["Left foot"] = { "LeftFoot", "Left Leg" },
+}
+local spot, move, turn = "Head", { 0, 0, 0 }, { 0, 0, 0 }
+local originalGrips, placing = {}, false
+local stopReset = function() end -- replaced by the tool animation section
+
+-- stops the raise, slash and lunge animations; your own animations show for others too
+local armDown, armToggle = false, nil
+local toolAnimations = {}
+for _, id in ipairs({ "507768375", "522635514", "522638767", "182393478", "129967390", "129967478" }) do
+	toolAnimations[id] = true
+end
+local function isToolAnimation(track)
+	local animation = track.Animation
+	if not animation then return false end
+	local id = animation.AnimationId:match("%d+$")
+	if id and toolAnimations[id] then return true end
+	-- games with custom versions keep them in the Animate script
+	local animate = LocalPlayer.Character:FindFirstChild("Animate")
+	for _, name in ipairs({ "toolnone", "toolslash", "toollunge" }) do
+		local folder = animate and animate:FindFirstChild(name)
+		for _, child in ipairs(folder and folder:GetChildren() or {}) do
+			if child:IsA("Animation") and child.AnimationId == animation.AnimationId then return true end
+		end
+	end
+	return animation.Name:lower():find("^tool") ~= nil
+end
+keep(RunService.Stepped, function()
+	if not armDown then return end
+	local h = getHumanoid()
+	local animator = h and h:FindFirstChildOfClass("Animator")
+	if not animator then return end
+	for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+		if isToolAnimation(track) then track:Stop(0) end
+	end
+end)
+
+local function regrip(tool, grip)
+	local h = getHumanoid()
+	tool.Grip = grip
+	task.wait(0.1)
+	h:UnequipTools()
+	task.wait(0.4)
+	if tool.Parent then h:EquipTool(tool) end
+end
+
+local function placeTool()
+	if placing then return end
+	local character, h = LocalPlayer.Character, getHumanoid()
+	if not (character and h) then return end
+	local tool = character:FindFirstChildOfClass("Tool")
+		or LocalPlayer:FindFirstChildOfClass("Backpack"):FindFirstChildOfClass("Tool")
+	if not (tool and tool:FindFirstChild("Handle")) then
+		notify("Tool", "You need a tool with a Handle.", "Warning")
+		return
+	end
+	placing = true
+	local ok, err = pcall(function()
+		if tool.Parent ~= character then h:EquipTool(tool) end
+		armToggle:Set(true)
+		task.wait(0.5)
+		local hand = character:FindFirstChild("RightHand") or character:FindFirstChild("Right Arm")
+		local weld = hand:WaitForChild("RightGrip", 2)
+		local part
+		for _, name in ipairs(spots[spot]) do part = part or character:FindFirstChild(name) end
+		assert(weld and part, "Could not find the grip or that body part")
+		local offset = CFrame.new(move[1], move[2] + (spot == "Head" and 1.5 or 0), move[3] + (spot == "Back" and 1 or 0))
+			* CFrame.Angles(math.rad(turn[1]), math.rad(turn[2]), math.rad(turn[3]))
+		originalGrips[tool] = originalGrips[tool] or tool.Grip
+		regrip(tool, (part.CFrame * offset):ToObjectSpace(hand.CFrame * weld.C0))
+	end)
+	placing = false
+	if ok then notify("Tool", "Moved to: " .. spot, "Success") else notify("Tool", tostring(err), "Error") end
+end
+
+local function resetTools()
+	for tool, grip in pairs(originalGrips) do
+		if tool.Parent then
+			if tool.Parent == LocalPlayer.Character then regrip(tool, grip) else tool.Grip = grip end
+		end
+	end
+	table.clear(originalGrips)
+end
+
+ToolTab:AddSection("Place your tool")
+ToolTab:AddLabel("The tool still follows your right hand, so it can sway as your arm moves. Stand still when you press Attach.")
+ToolTab:AddDropdown({ Name = "Body spot", Flag = "toolSpot", Default = spot,
+	Options = { "Head", "Torso", "Back", "Left hand", "Right hand", "Left foot", "Right foot" },
+	Callback = function(v) spot = v or spot end })
+for i, axis in ipairs({ "Left / right", "Down / up", "Front / back" }) do
+	ToolTab:AddSlider({ Name = axis, Flag = "toolMove" .. i, Min = -5, Max = 5, Increment = 0.25, Default = 0,
+		Callback = function(v) move[i] = v end })
+end
+for i, axis in ipairs({ "Tilt", "Spin", "Roll" }) do
+	ToolTab:AddSlider({ Name = axis, Flag = "toolTurn" .. i, Min = -180, Max = 180, Increment = 15, Default = 0,
+		Callback = function(v) turn[i] = v end })
+end
+armToggle = ToolTab:AddToggle({ Name = "Keep arm down", Flag = "toolArm",
+	Callback = function(v) armDown = v end })
+ToolTab:AddButton({ Name = "Attach tool here", Callback = placeTool })
+ToolTab:AddButton({ Name = "Reset tool grip", Callback = function()
+	armToggle:Set(false)
+	stopReset()
+	resetTools()
+end })
+onCleanup(function() task.spawn(resetTools) end)
+
+-- TOOL ANIMATION: each frame is a tool position saved from the settings above
+local frameList, playToken, previewGrip = {}, 0, nil
+local frameLabel
+
+local function showFrames() frameLabel:Set("Frames saved: " .. #frameList) end
+
+local function stopToolAnimation()
+	playToken += 1
+	if previewGrip then
+		if previewGrip.weld.Parent then previewGrip.weld.C1 = previewGrip.original end
+		previewGrip = nil
+	end
+end
+
+-- works out the grip for every frame with the arm already lowered
+local function buildGrips()
+	local character, h = LocalPlayer.Character, getHumanoid()
+	local tool = character and character:FindFirstChildOfClass("Tool")
+	if not (h and tool and tool:FindFirstChild("Handle")) then
+		notify("Tool animation", "Hold a tool first.", "Warning")
+		return
+	end
+	if #frameList < 2 then notify("Tool animation", "Add at least two frames.", "Warning") return end
+	armToggle:Set(true)
+	task.wait(0.5)
+	local hand = character:FindFirstChild("RightHand") or character:FindFirstChild("Right Arm")
+	local weld = hand and hand:FindFirstChild("RightGrip")
+	if not weld then return end
+	local grips = {}
+	for _, frame in ipairs(frameList) do
+		local part
+		for _, name in ipairs(spots[frame.spot]) do part = part or character:FindFirstChild(name) end
+		table.insert(grips, (part.CFrame * frame.offset):ToObjectSpace(hand.CFrame * weld.C0))
+	end
+	originalGrips[tool] = originalGrips[tool] or tool.Grip
+	return grips, tool, weld
+end
+
+local function preview()
+	stopToolAnimation()
+	local token = playToken
+	local grips, tool, weld = buildGrips()
+	if not grips or token ~= playToken then return end
+	previewGrip = { weld = weld, original = weld.C1 }
+	local i = 1
+	while alive and token == playToken and weld.Parent do
+		local from, to, t = grips[i], grips[i % #grips + 1], 0
+		while t < 1 and token == playToken and weld.Parent do
+			t = math.min(1, t + RunService.Heartbeat:Wait() / 0.35)
+			if token == playToken then weld.C1 = from:Lerp(to, t) end
+		end
+		i = i % #grips + 1
+	end
+end
+
+local function playForEveryone()
+	stopToolAnimation()
+	local token = playToken
+	local grips, tool = buildGrips()
+	if not grips then return end
+	local i = 1
+	while alive and token == playToken and tool.Parent == LocalPlayer.Character and not placing do
+		placing = true
+		pcall(regrip, tool, grips[i])
+		placing = false
+		i = i % #grips + 1
+		task.wait(0.3)
+	end
+end
+
+ToolTab:AddSection("Tool animation")
+ToolTab:AddLabel("Set a position above, add it as a frame, then change it and add another.")
+frameLabel = ToolTab:AddLabel("Frames saved: 0")
+ToolTab:AddButton({ Name = "Add frame", Callback = function()
+	local offset = CFrame.new(move[1], move[2] + (spot == "Head" and 1.5 or 0), move[3] + (spot == "Back" and 1 or 0))
+		* CFrame.Angles(math.rad(turn[1]), math.rad(turn[2]), math.rad(turn[3]))
+	table.insert(frameList, { spot = spot, offset = offset })
+	showFrames()
+end })
+ToolTab:AddButton({ Name = "Smooth preview (only you)", Callback = preview })
+ToolTab:AddButton({ Name = "Play for everyone (choppy)", Callback = playForEveryone })
+ToolTab:AddButton({ Name = "Stop animation", Callback = stopToolAnimation })
+ToolTab:AddButton({ Name = "Clear frames", Callback = function()
+	stopToolAnimation()
+	table.clear(frameList)
+	showFrames()
+end })
+stopReset = function() stopToolAnimation() task.wait(0.6) end
+onCleanup(stopToolAnimation)
+
+--========================================================
+-- TOOL EDITOR: drag or type any value, no min/max
+--========================================================
+local editor -- nil while closed
+
+local function editorTool()
+	local character = LocalPlayer.Character
+	local tool = character and character:FindFirstChildOfClass("Tool")
+	local hand = character and (character:FindFirstChild("RightHand") or character:FindFirstChild("Right Arm"))
+	local weld = hand and hand:FindFirstChild("RightGrip")
+	if tool and weld then return tool, hand, weld, character end
+end
+
+local function editorOffset()
+	local p, r = editor.pos, editor.rot
+	return CFrame.new(p[1], p[2], p[3]) * CFrame.Angles(math.rad(r[1]), math.rad(r[2]), math.rad(r[3]))
+end
+
+local function editorGrip()
+	local tool, hand, weld, character = editorTool()
+	if not tool then return end
+	local part
+	for _, name in ipairs(spots[editor.spot]) do part = part or character:FindFirstChild(name) end
+	if part then return (part.CFrame * editorOffset()):ToObjectSpace(hand.CFrame * weld.C0), weld, tool end
+end
+
+local function showEdit()
+	stopToolAnimation()
+	local grip, weld = editorGrip()
+	if grip then weld.C1 = grip end
+	editor.info.Text = string.format("%s | frame %d/%d", editor.spot, editor.index, #frameList)
+	for _, f in ipairs(editor.fields) do
+		if not f.box:IsFocused() then f.box.Text = string.format("%.2f", f.list[f.axis]) end
+	end
+end
+
+local function loadFrame(i)
+	if #frameList == 0 then return end
+	editor.index = (i - 1) % #frameList + 1
+	local frame = frameList[editor.index]
+	local at = frame.offset.Position
+	local x, y, z = frame.offset:ToEulerAnglesXYZ()
+	editor.spot = frame.spot
+	-- update in place so the fields stay linked
+	editor.pos[1], editor.pos[2], editor.pos[3] = at.X, at.Y, at.Z
+	editor.rot[1], editor.rot[2], editor.rot[3] = math.deg(x), math.deg(y), math.deg(z)
+	showEdit()
+end
+
+local function closeEditor()
+	local e = editor
+	if not e then return end
+	stopToolAnimation()
+	editor = nil
+	for _, c in ipairs(e.connections) do c:Disconnect() end
+	for track, speed in pairs(e.frozen) do
+		if track.IsPlaying then track:AdjustSpeed(speed) end
+	end
+	local _, _, weld = editorTool()
+	if weld and weld == e.weld then weld.C1 = e.rest end
+	if e.root.Parent then e.root.Anchored = false end
+	workspace.CurrentCamera.CameraType = e.cameraType
+	resetCamera()
+	e.gui:Destroy()
+	Window:SetVisible(not ENV.NexusPad.editorFromPad)
+end
+
+local function openEditor()
+	if editor then return end
+	if flight.mode ~= "Off" or following then notify("Editor", "Stop flying and following first.", "Warning") return end
+	local character, h, root = LocalPlayer.Character, getHumanoid(), getRoot()
+	if not (h and root and character:FindFirstChildOfClass("Tool")) then
+		notify("Editor", "Hold a tool first.", "Warning")
+		return
+	end
+	armToggle:Set(true)
+	task.wait(0.5)
+	local tool, _, weld = editorTool()
+	if not tool or editor then return end
+
+	local camera = workspace.CurrentCamera
+	local look = root.CFrame.LookVector
+	editor = { spot = spot, pos = { 0, spot == "Head" and 1.5 or 0, 0 }, rot = { 0, 0, 0 }, index = 0,
+		fine = false, fields = {}, yaw = math.atan2(-look.X, -look.Z) + math.pi, pitch = -0.2, distance = 10,
+		root = root, weld = weld, rest = weld.C1, frozen = {}, connections = {}, cameraType = camera.CameraType }
+	local e = editor
+	root.Anchored = true
+	camera.CameraType = Enum.CameraType.Scriptable
+	Window:SetVisible(false)
+	local function listen(signal, fn) table.insert(e.connections, signal:Connect(fn)) end
+
+	listen(RunService.Stepped, function()
+		local animator = h:FindFirstChildOfClass("Animator")
+		for _, track in ipairs(animator and animator:GetPlayingAnimationTracks() or {}) do
+			if e.frozen[track] == nil then e.frozen[track] = track.Speed end
+			track:AdjustSpeed(0)
+		end
+	end)
+	listen(RunService.RenderStepped, function()
+		camera.CameraType = Enum.CameraType.Scriptable
+		camera.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, e.yaw, 0) * CFrame.Angles(e.pitch, 0, 0)
+			* CFrame.new(0, 0, e.distance)
+	end)
+	local function orbit(yaw, pitch, zoom)
+		e.yaw += yaw
+		e.pitch = math.clamp(e.pitch + pitch, -1.4, 1.4)
+		e.distance = math.max(1, e.distance + zoom)
+	end
+
+	local dragging, last -- camera drag
+	local scrub -- value drag
+	listen(UserInputService.InputBegan, function(input, gp)
+		local kind = input.UserInputType
+		if not gp and (kind == Enum.UserInputType.MouseButton2 or kind == Enum.UserInputType.Touch) then
+			dragging, last = input, input.Position
+		end
+	end)
+	listen(UserInputService.InputChanged, function(input, gp)
+		local mouseMove = input.UserInputType == Enum.UserInputType.MouseMovement
+		if scrub and (input == scrub.input
+			or (mouseMove and scrub.input.UserInputType == Enum.UserInputType.MouseButton1)) then
+			local dx = input.Position.X - scrub.x
+			scrub.x = input.Position.X
+			local f = scrub.field
+			f.list[f.axis] += dx * f.rate * (e.fine and 0.2 or 1)
+			showEdit()
+		elseif input.UserInputType == Enum.UserInputType.MouseWheel and not gp then
+			orbit(0, 0, -input.Position.Z)
+		elseif dragging and (input == dragging
+			or (mouseMove and dragging.UserInputType == Enum.UserInputType.MouseButton2)) then
+			local d = input.Position - last
+			last = input.Position
+			orbit(-d.X * 0.01, -d.Y * 0.01, 0)
+		end
+	end)
+	listen(UserInputService.InputEnded, function(input)
+		if dragging and input.UserInputType == dragging.UserInputType then dragging = nil end
+		if scrub and input.UserInputType == scrub.input.UserInputType then scrub = nil end
+	end)
+	listen(LocalPlayer.CharacterRemoving, closeEditor)
+
+	e.gui = make("ScreenGui", PlayerGui, { Name = "NEXUS_Editor", ResetOnSpawn = false, DisplayOrder = 40 })
+	local panel = make("Frame", e.gui, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0),
+		Size = UDim2.fromOffset(260, 0), AutomaticSize = Enum.AutomaticSize.Y, Active = true, Draggable = true,
+		BackgroundColor3 = Color3.fromRGB(17, 15, 30), BackgroundTransparency = 0.1, BorderSizePixel = 0 })
+	make("UIScale", panel, { Scale = math.min(1, (camera.ViewportSize.Y - 20) / 440) })
+	make("UICorner", panel, { CornerRadius = UDim.new(0, 14) })
+	make("UIStroke", panel, { Color = PURPLE, Transparency = 0.3 })
+	make("UIPadding", panel, { PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8),
+		PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
+	make("UIListLayout", panel, { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder })
+	e.info = make("TextLabel", panel, { LayoutOrder = 0, Size = UDim2.new(1, 0, 0, 22), BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = Color3.new(1, 1, 1) })
+
+	local order = 0
+	local function holderRow()
+		order += 1
+		return make("Frame", panel, { LayoutOrder = order, Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1 })
+	end
+
+	local function field(name, list, axis, rate)
+		local holder = holderRow()
+		local strip = make("TextButton", holder, { Size = UDim2.new(1, -74, 1, 0), Text = "< " .. name .. " >",
+			Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = Color3.new(1, 1, 1), AutoButtonColor = false,
+			BackgroundColor3 = PURPLE, BackgroundTransparency = 0.55, BorderSizePixel = 0 })
+		make("UICorner", strip, { CornerRadius = UDim.new(0, 8) })
+		local box = make("TextBox", holder, { Position = UDim2.new(1, -70, 0, 0), Size = UDim2.new(0, 70, 1, 0),
+			ClearTextOnFocus = false, Font = Enum.Font.GothamMedium, TextSize = 12, Text = "",
+			TextColor3 = Color3.new(1, 1, 1), BackgroundColor3 = Color3.fromRGB(35, 30, 55), BorderSizePixel = 0 })
+		make("UICorner", box, { CornerRadius = UDim.new(0, 8) })
+		local f = { list = list, axis = axis, rate = rate, box = box }
+		table.insert(e.fields, f)
+		listen(strip.InputBegan, function(input)
+			local kind = input.UserInputType
+			if kind == Enum.UserInputType.MouseButton1 or kind == Enum.UserInputType.Touch then
+				scrub = { input = input, x = input.Position.X, field = f }
+			end
+		end)
+		listen(box.FocusLost, function()
+			local n = tonumber(box.Text)
+			-- only reject text, nan and infinity, which would break the weld
+			if n and n == n and math.abs(n) ~= math.huge then list[axis] = n end
+			showEdit()
+		end)
+	end
+
+	for axis, name in ipairs({ "Left / right", "Down / up", "Front / back" }) do
+		field(name, e.pos, axis, 0.02)
+	end
+	for axis, name in ipairs({ "Tilt", "Spin", "Roll" }) do
+		field(name, e.rot, axis, 1)
+	end
+
+	local function row(buttons)
+		local holder = holderRow()
+		make("UIListLayout", holder, { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4),
+			SortOrder = Enum.SortOrder.LayoutOrder })
+		for i, spec in ipairs(buttons) do
+			local b = make("TextButton", holder, { LayoutOrder = i, Text = spec[1], TextSize = 11,
+				Size = UDim2.new(1 / #buttons, -4 * (#buttons - 1) / #buttons, 1, 0), Font = Enum.Font.GothamBold,
+				TextColor3 = Color3.new(1, 1, 1), BackgroundColor3 = PURPLE, BackgroundTransparency = 0.55,
+				BorderSizePixel = 0 })
+			make("UICorner", b, { CornerRadius = UDim.new(0, 8) })
+			listen(b.MouseButton1Click, spec[2])
+		end
+	end
+
+	row({ { "Body spot", function()
+		local names = { "Head", "Torso", "Back", "Left hand", "Right hand", "Left foot", "Right foot" }
+		e.spot = names[table.find(names, e.spot) % #names + 1]
+		showEdit()
+	end }, { "Fine / big", function()
+		e.fine = not e.fine
+		notify("Editor", e.fine and "Fine dragging" or "Big dragging")
+	end } })
+	row({ { "Cam left", function() orbit(-0.4, 0, 0) end }, { "Cam right", function() orbit(0.4, 0, 0) end },
+		{ "Zoom +", function() orbit(0, 0, -1.5) end }, { "Zoom -", function() orbit(0, 0, 1.5) end } })
+	row({ { "< Frame", function() loadFrame(e.index - 1) end }, { "Frame >", function() loadFrame(e.index + 1) end } })
+	row({ { "Add", function()
+		e.index = math.min(e.index + 1, #frameList + 1)
+		table.insert(frameList, e.index, { spot = e.spot, offset = editorOffset() })
+		showFrames() showEdit()
+	end }, { "Save", function()
+		if not frameList[e.index] then notify("Editor", "Add a frame first.", "Warning") return end
+		frameList[e.index] = { spot = e.spot, offset = editorOffset() }
+		notify("Editor", "Frame " .. e.index .. " saved.", "Success")
+	end }, { "Delete", function()
+		if not table.remove(frameList, e.index) then return end
+		e.index = math.min(e.index, #frameList)
+		showFrames()
+		if e.index > 0 then loadFrame(e.index) else showEdit() end
+	end } })
+	row({ { "Test anim", function() task.spawn(preview) end }, { "Stop", function() showEdit() end } })
+	row({ { "Re-equip", function()
+		local grip, _, held = editorGrip()
+		if not grip or placing then return end
+		stopToolAnimation()
+		placing = true
+		originalGrips[held] = originalGrips[held] or held.Grip
+		pcall(regrip, held, grip)
+		placing = false
+		local _, _, newWeld = editorTool()
+		if newWeld then e.weld, e.rest = newWeld, newWeld.C1 end
+	end }, { "Close", closeEditor } })
+	showEdit()
+end
+
+ToolTab:AddSection("Editor")
+ToolTab:AddButton({ Name = "Open tool editor", Description = "Own camera, drag or type any value",
+	Callback = function() ENV.NexusPad.editorFromPad = false openEditor() end })
+onCleanup(closeEditor)
+
+--========================================================
+-- CONTROLS: on-screen pad, hotkeys, auto freeze
+-- in its own function so it does not use up the script's local limit
+--========================================================
+;(function()
+	local frozen, autoFreeze = false, true
+	local animateScript, freezeToggle
+
+	-- stops idle, walk and tool poses; you can still move
+	local function setFreeze(v)
+		if v == frozen then return end
+		frozen = v
+		local character = LocalPlayer.Character
+		if v then
+			local animate = character and character:FindFirstChild("Animate")
+			if animate and animate:IsA("LocalScript") and not animate.Disabled then
+				animate.Disabled = true
+				animateScript = animate
+			end
+		elseif animateScript then
+			if animateScript.Parent then animateScript.Disabled = false end
+			animateScript = nil
+		end
+		if freezeToggle then freezeToggle:Set(v, true) end
+		notify("Animations", v and "Frozen" or "Back to normal")
+	end
+
+	keep(RunService.Stepped, function()
+		if not frozen or editor or rewinding then return end
+		local h = getHumanoid()
+		local animator = h and h:FindFirstChildOfClass("Animator")
+		if not animator then return end
+		for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+			-- your emotes and flight animations still play
+			if track ~= emoteTrack and track ~= flight.track then track:Stop(0) end
+		end
+	end)
+
+	-- freeze when a tool you generated shows up
+	local known = setmetatable({}, { __mode = "k" })
+	local function added(item)
+		if not item:IsA("Tool") or known[item] then return end
+		known[item] = true
+		if autoFreeze and os.clock() - ENV.NexusPad.lastGenerated < 20 then setFreeze(true) end
+	end
+	local function watch(container)
+		if not container then return end
+		for _, item in ipairs(container:GetChildren()) do
+			if item:IsA("Tool") then known[item] = true end
+		end
+		keep(container.ChildAdded, added)
+	end
+	watch(LocalPlayer:FindFirstChildOfClass("Backpack"))
+	watch(LocalPlayer.Character)
+	keep(LocalPlayer.ChildAdded, function(child)
+		if child:IsA("Backpack") then watch(child) end
+	end)
+	keep(LocalPlayer.CharacterAdded, function(character)
+		frozen, animateScript = false, nil
+		if freezeToggle then freezeToggle:Set(false, true) end
+		watch(character)
+	end)
+
+	local animPlaying = false
+	local function generateLast()
+		local last = history[1] and historyByLabel[history[1]]
+		if last then generate(table.unpack(last)) else generate(gen.prompt, gen.x, gen.y, gen.z) end
+	end
+	local function toggleEditor()
+		if editor then closeEditor() return end
+		ENV.NexusPad.editorFromPad = true
+		task.spawn(openEditor)
+	end
+	local function toggleAnim()
+		animPlaying = not animPlaying
+		if animPlaying then task.spawn(preview) else stopToolAnimation() end
+	end
+	local function toggleFly()
+		if not flight.enabled then flightToggle:Set(true) end
+		task.spawn(function()
+			if flight.mode == "Off" then takeoff() else land() end
+		end)
+	end
+
+	-- on-screen pad: drag the title to move it, tap it to fold it
+	local gui = make("ScreenGui", PlayerGui, { Name = "NEXUS_Pad", ResetOnSpawn = false, DisplayOrder = 35 })
+	local pad = make("Frame", gui, { Position = UDim2.new(0, 12, 0.3, 0), Size = UDim2.fromOffset(216, 34),
+		BackgroundColor3 = Color3.fromRGB(17, 15, 30), BackgroundTransparency = 0.15, BorderSizePixel = 0,
+		Active = true })
+	make("UICorner", pad, { CornerRadius = UDim.new(0, 12) })
+	make("UIStroke", pad, { Color = PURPLE, Transparency = 0.3 })
+	local title = make("TextButton", pad, { Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1,
+		Text = "NEXUS controls", Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = Color3.new(1, 1, 1) })
+	local grid = make("Frame", pad, { Position = UDim2.fromOffset(6, 34), Size = UDim2.fromOffset(204, 0),
+		BackgroundTransparency = 1 })
+	make("UIGridLayout", grid, { CellSize = UDim2.fromOffset(64, 30), CellPadding = UDim2.fromOffset(6, 6),
+		SortOrder = Enum.SortOrder.LayoutOrder })
+
+	local buttons = {
+		{ "Generate", generateLast },
+		{ "Editor", toggleEditor },
+		{ "Freeze", function() setFreeze(not frozen) end },
+		{ "Attach", function() task.spawn(placeTool) end },
+		{ "Play anim", toggleAnim },
+		{ "Reset grip", function() task.spawn(function() armToggle:Set(false) stopReset() resetTools() end) end },
+		{ "Fly", toggleFly },
+		{ "Noclip", function() noclip = not noclip if not noclip and not following then restoreCollisions() end
+			notify("Noclip", noclip and "On" or "Off") end },
+		{ "Record", function() recordToggle:Set(not recording) end },
+		{ "Rewind", rewind },
+		{ "TTS box", toggleMini },
+		{ "Watch", spectateNext },
+		{ "Stop watch", function() spectateToggle:Set(false) end },
+		{ "Emote", function() if emoteTrack then stopEmote() else playEmote() end end },
+		{ "Menu", function() Window:SetVisible(true) end },
+	}
+	for i, spec in ipairs(buttons) do
+		local b = make("TextButton", grid, { LayoutOrder = i, Text = spec[1], TextSize = 11,
+			Font = Enum.Font.GothamBold, TextColor3 = Color3.new(1, 1, 1), BackgroundColor3 = PURPLE,
+			BackgroundTransparency = 0.55, BorderSizePixel = 0 })
+		make("UICorner", b, { CornerRadius = UDim.new(0, 8) })
+		keep(b.MouseButton1Click, spec[2])
+	end
+	local open = true
+	local function fold()
+		grid.Visible = open
+		pad.Size = UDim2.fromOffset(216, open and 34 + math.ceil(#buttons / 3) * 36 or 34)
+	end
+	fold()
+
+	local drag, from, origin, moved
+	keep(title.InputBegan, function(input)
+		local kind = input.UserInputType
+		if kind == Enum.UserInputType.MouseButton1 or kind == Enum.UserInputType.Touch then
+			drag, from, origin, moved = input, input.Position, pad.Position, false
+		end
+	end)
+	keep(UserInputService.InputChanged, function(input)
+		if not drag then return end
+		if input ~= drag and not (input.UserInputType == Enum.UserInputType.MouseMovement
+			and drag.UserInputType == Enum.UserInputType.MouseButton1) then return end
+		local d = input.Position - from
+		if d.Magnitude > 6 then moved = true end
+		if moved then
+			pad.Position = UDim2.new(origin.X.Scale, origin.X.Offset + d.X, origin.Y.Scale, origin.Y.Offset + d.Y)
+		end
+	end)
+	keep(UserInputService.InputEnded, function(input)
+		if not drag or input.UserInputType ~= drag.UserInputType then return end
+		drag = nil
+		if not moved then open = not open fold() end
+	end)
+
+	QuickTab:AddSection("Control pad")
+	QuickTab:AddToggle({ Name = "Show control pad", Default = true, Callback = function(v) gui.Enabled = v end })
+	QuickTab:AddToggle({ Name = "Auto freeze on generated tool", Default = true,
+		Callback = function(v) autoFreeze = v end })
+	freezeToggle = QuickTab:AddToggle({ Name = "Freeze my animations", Flag = "__freeze", Callback = setFreeze })
+	for _, key in ipairs({
+		{ "Generate key", Enum.KeyCode.G, generateLast },
+		{ "Editor key", Enum.KeyCode.H, toggleEditor },
+		{ "Freeze key", Enum.KeyCode.J, function() setFreeze(not frozen) end },
+		{ "Attach tool key", Enum.KeyCode.K, function() task.spawn(placeTool) end },
+		{ "Tool animation key", Enum.KeyCode.L, toggleAnim },
+	}) do
+		QuickTab:AddKeybind({ Name = key[1], Default = key[2], Callback = key[3] })
+	end
+
+	onCleanup(function()
+		setFreeze(false)
+		gui:Destroy()
+	end)
+end)()
+
+--========================================================
+-- TARGET MODE: watch a player, tool copy on them, walk follow, custom commands
+--========================================================
+;(function()
+	local tab = Window:CreateTab("Target")
+	local target, ghost, current
+	local smooth, gap, walking = 12, 6, false
+	local shadowToggle, walkToggle
+
+	local function removeGhost()
+		if ghost then ghost:Destroy() end
+		ghost, current = nil, nil
+	end
+
+	-- a copy of your tool that exists only on your screen
+	local function makeGhost()
+		removeGhost()
+		local h = getHumanoid()
+		local character = LocalPlayer.Character
+		if not (h and character) then return false end
+		local tool = character:FindFirstChildOfClass("Tool")
+		if not tool then
+			local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+			tool = backpack and backpack:FindFirstChildOfClass("Tool")
+			if tool then h:EquipTool(tool) end
+		end
+		if not (tool and tool:FindFirstChild("Handle")) then
+			notify("Target", "You need a tool with a Handle.", "Warning")
+			return false
+		end
+		local was = tool.Archivable
+		tool.Archivable = true
+		local clone = tool:Clone()
+		tool.Archivable = was
+		if not clone then return false end
+		local model = Instance.new("Model")
+		for _, child in ipairs(clone:GetChildren()) do child.Parent = model end
+		clone:Destroy()
+		for _, item in ipairs(model:GetDescendants()) do
+			if item:IsA("BasePart") then
+				item.Anchored, item.CanCollide, item.CanTouch, item.CanQuery = true, false, false, false
+			elseif item:IsA("BaseScript") then
+				item:Destroy()
+			end
+		end
+		model.PrimaryPart = model:FindFirstChild("Handle")
+		model.Parent = workspace.CurrentCamera
+		ghost = model
+		return true
+	end
+
+	local function setShadow(v)
+		if v then
+			if not (target and getRoot(target)) then
+				notify("Target", "Select a player who has spawned.", "Warning")
+				shadowToggle:Set(false, true)
+				return
+			end
+			if not makeGhost() then shadowToggle:Set(false, true) return end
+			selected = target
+			spectateToggle:Set(true)
+		else
+			removeGhost()
+			spectateToggle:Set(false)
+		end
+	end
+
+	keep(RunService.RenderStepped, function(dt)
+		if not ghost then return end
+		local root = target and target.Parent and getRoot(target)
+		if not root then return end
+		-- the Tool Position sliders nudge it; all zero means exactly on them
+		local goal = root.CFrame * CFrame.new(move[1], move[2], move[3])
+			* CFrame.Angles(math.rad(turn[1]), math.rad(turn[2]), math.rad(turn[3]))
+		current = current and current:Lerp(goal, 1 - math.exp(-smooth * dt)) or goal
+		ghost:PivotTo(current)
+	end)
+
+	-- walks your own character after them, like normal movement, so others see it
+	local walkClock = 0
+	keep(RunService.Heartbeat, function(dt)
+		walkClock += dt
+		if not walking or walkClock < 0.1 then return end
+		walkClock = 0
+		local root, other, h = getRoot(), target and target.Parent and getRoot(target), getHumanoid()
+		if not (root and other and h) or following or flight.mode ~= "Off" then return end
+		local goal = (other.CFrame * CFrame.new(0, 0, gap)).Position
+		if (goal - root.Position).Magnitude > 2 then h:MoveTo(goal) end
+		if other.Position.Y - root.Position.Y > 4 then h.Jump = true end
+	end)
+
+	tab:AddSection("Target")
+	playerDropdown(tab, "Player", "__modeTarget", function(player)
+		target, current = player, nil
+		if ghost then selected = player end
+	end)
+	shadowToggle = tab:AddToggle({ Name = "Watch + tool on them (only you see it)", Flag = "__shadow",
+		Callback = setShadow })
+	walkToggle = tab:AddToggle({ Name = "Walk follow (others see it)", Flag = "__walk",
+		Callback = function(v) walking = v end })
+	tab:AddSlider({ Name = "Follow distance", Min = 3, Max = 30, Default = 6, Callback = function(v) gap = v end })
+	tab:AddSlider({ Name = "Tool smoothness (lower is smoother)", Min = 2, Max = 30, Default = 12,
+		Callback = function(v) smooth = v end })
+	tab:AddKeybind({ Name = "Watch mode key", Default = Enum.KeyCode.N,
+		Callback = function() shadowToggle:Set(ghost == nil) end })
+	tab:AddKeybind({ Name = "Walk follow key", Default = Enum.KeyCode.M,
+		Callback = function() walkToggle:Set(not walking) end })
+
+	-- custom commands: typed by you or by the selected player, nobody else
+	local HttpService = game:GetService("HttpService")
+	local FILE = "NEXUS_commands.json"
+	local commands, newName, newAction, newValue = {}, "", "Generate", ""
+	local list, picked, listLabel
+	pcall(function() commands = HttpService:JSONDecode(readfile(FILE)) end)
+
+	local function names()
+		local out = {}
+		for name in pairs(commands) do table.insert(out, name) end
+		table.sort(out)
+		return out
+	end
+	local function changed()
+		pcall(function() writefile(FILE, HttpService:JSONEncode(commands)) end)
+		list:Refresh(names(), true)
+		listLabel:Set("Commands: " .. (#names() > 0 and "/" .. table.concat(names(), "  /") or "none"))
+	end
+
+	local actions = {
+		["Generate"] = function(value)
+			local prompt, size = value:match("^(.-)%s+%-%s+(.+)$")
+			if prompt then generate(prompt, parseSize(size)) else generate(value, gen.x, gen.y, gen.z) end
+		end,
+		["Say (TTS)"] = speak,
+		["Chat message"] = sendChat,
+		["Play emote"] = function(value) emoteId = value playEmote() end,
+		["Stop emote"] = stopEmote,
+		["Tool on them"] = function() shadowToggle:Set(true) end,
+		["Remove tool"] = function() shadowToggle:Set(false) end,
+		["Walk follow"] = function() walkToggle:Set(true) end,
+		["Stop follow"] = function() walkToggle:Set(false) end,
+	}
+
+	local baseChat, lastRun = handleChat, {}
+	handleChat = function(message, sender)
+		local name = typeof(message) == "string" and message:match("^%s*/(%S+)%s*$")
+		local command = name and commands[name:lower()]
+		if not command then return baseChat(message, sender) end
+		if not (alive and sender and (sender == LocalPlayer or sender == target)) then return end
+		-- also covers one message arriving from several chat events
+		local key = sender.UserId .. name:lower()
+		if os.clock() - (lastRun[key] or -math.huge) < (sender == LocalPlayer and 1.5 or 5) then return end
+		lastRun[key] = os.clock()
+		local action = actions[command.action]
+		if action then task.spawn(action, command.value) end
+	end
+
+	tab:AddSection("Create a command")
+	tab:AddTextBox({ Name = "Command name", Callback = function(v) newName = tostring(v) end })
+	tab:AddDropdown({ Name = "What it does", Flag = "__cmdAction", Default = newAction,
+		Options = { "Generate", "Say (TTS)", "Chat message", "Play emote", "Stop emote", "Tool on them",
+			"Remove tool", "Walk follow", "Stop follow" },
+		Callback = function(v) newAction = v or newAction end })
+	tab:AddTextBox({ Name = "Value (prompt, text or animation ID)", Callback = function(v) newValue = tostring(v) end })
+	tab:AddButton({ Name = "Save command", Callback = function()
+		local name = trim(newName):lower():gsub("^/", "")
+		if name == "" or name:find("%s") or name == "generate" or name == "genarate" or name == "stop" then
+			notify("Commands", "Use one word that is not generate or stop.", "Warning")
+			return
+		end
+		commands[name] = { action = newAction, value = newValue }
+		changed()
+		notify("Commands", "Saved /" .. name, "Success")
+	end })
+	list = tab:AddDropdown({ Name = "Saved", Flag = "__cmdList", Options = names(),
+		Callback = function(v) picked = v end })
+	tab:AddButton({ Name = "Delete selected command", Callback = function()
+		if picked then commands[picked] = nil picked = nil changed() end
+	end })
+	listLabel = tab:AddLabel("Commands: none")
+	changed()
+
+	keep(Players.PlayerRemoving, function(player)
+		if player ~= target then return end
+		target = nil
+		walkToggle:Set(false)
+		shadowToggle:Set(false)
+	end)
+	keep(LocalPlayer.CharacterRemoving, function() shadowToggle:Set(false) end)
+	onCleanup(function() walking = false removeGhost() end)
+end)()
+
+--========================================================
+-- EARTH COLLISION: generate, drop from high up, impact, clean up
+--========================================================
+;(function()
+	local tab = Window:CreateTab("Earth")
+	local size, height, duration, lead = 50, 500, 10, 4
+	local earthPrompt, impactPrompt, animId = "Planet Earth", "Ground impact shockwave", ""
+	local running = 0 -- changes whenever a run starts or is cancelled
+	local busyRun, startSpot = false, nil
+
+	-- generates, waits for the new tool and equips it
+	local function makeTool(prompt, run)
+		local before = toolSet()
+		if not generate(prompt, size, size, size) then return end
+		local deadline = os.clock() + 20
+		while running == run and os.clock() < deadline do
+			task.wait(0.2)
+			for tool in pairs(toolSet()) do
+				local h = getHumanoid()
+				if not before[tool] and h then
+					h:EquipTool(tool)
+					return tool
+				end
+			end
+		end
+	end
+
+	local function discard(tool)
+		local h = getHumanoid()
+		if h then h:UnequipTools() end
+		task.wait(0.3)
+		if tool then tool:Destroy() end
+	end
+
+	local function finish(back)
+		busyRun = false
+		stopEmote()
+		local root = getRoot()
+		if root and back and startSpot then
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.CFrame = startSpot
+		end
+	end
+
+	local function start()
+		if busyRun then return end
+		local root = getRoot()
+		if not root or flight.mode ~= "Off" or following then
+			notify("Earth", "Spawn in and stop flying or following first.", "Warning")
+			return
+		end
+		busyRun, running = true, running + 1
+		local run = running
+		startSpot = root.CFrame
+		local earth = makeTool(earthPrompt, run)
+		if running ~= run then return end
+		if not earth then
+			notify("Earth", "No tool appeared. Try a smaller size.", "Warning")
+			finish(false)
+			return
+		end
+		if animId ~= "" then emoteId = animId playEmote() end
+		local elapsed, before = 0, nil
+		while elapsed < duration and running == run do
+			elapsed += RunService.Heartbeat:Wait()
+			root = getRoot()
+			if not root then finish(false) return end
+			-- ask for the impact early so it is ready at landing
+			if not before and duration - elapsed <= lead then
+				before = toolSet()
+				generate(impactPrompt, size, size, size)
+			end
+			local left = 1 - math.min(elapsed / duration, 1) ^ 1.6
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.CFrame = startSpot + Vector3.new(0, height * left, 0)
+		end
+		if running ~= run then return end
+		stopEmote()
+		local impact
+		local deadline = os.clock() + 20
+		while before and not impact and running == run and os.clock() < deadline do
+			for tool in pairs(toolSet()) do
+				if not before[tool] then impact = tool break end
+			end
+			if not impact then task.wait(0.05) end
+		end
+		if running ~= run then return end
+		discard(earth)
+		local h = getHumanoid()
+		if impact and impact.Parent and h then
+			h:EquipTool(impact)
+			task.wait(3)
+			if running ~= run then return end
+			discard(impact)
+		else
+			notify("Earth", "The impact tool did not appear.", "Warning")
+		end
+		finish(false)
+	end
+
+	local function cancel()
+		if not busyRun then return end
+		running += 1
+		local h = getHumanoid()
+		if h then h:UnequipTools() end
+		finish(true)
+	end
+
+	tab:AddSection("Earth collision")
+	tab:AddTextBox({ Name = "Size (the game may cap it)", Numeric = true, Default = size,
+		Callback = function(v) size = tonumber(v) or size end })
+	tab:AddSlider({ Name = "Drop height", Min = 100, Max = 2000, Increment = 50, Default = height,
+		Callback = function(v) height = v end })
+	tab:AddSlider({ Name = "Fall time", Min = 5, Max = 20, Default = duration, Suffix = "s",
+		Callback = function(v) duration = v end })
+	tab:AddSlider({ Name = "Request impact this long before landing", Min = 0, Max = 15, Default = lead, Suffix = "s",
+		Callback = function(v) lead = v end })
+	tab:AddTextBox({ Name = "Earth prompt", Default = earthPrompt, Callback = function(v) earthPrompt = tostring(v) end })
+	tab:AddTextBox({ Name = "Impact prompt", Default = impactPrompt, Callback = function(v) impactPrompt = tostring(v) end })
+	tab:AddTextBox({ Name = "Animation ID (optional)", Callback = function(v) animId = tostring(v) end })
+	tab:AddButton({ Name = "Start", Callback = function() task.spawn(start) end })
+	tab:AddButton({ Name = "Cancel", Callback = cancel })
+	tab:AddKeybind({ Name = "Start or cancel key", Default = Enum.KeyCode.P,
+		Callback = function() if busyRun then cancel() else task.spawn(start) end end })
+
+	keep(LocalPlayer.CharacterAdded, function() running += 1 busyRun = false end)
+	onCleanup(function() cancel() end)
+end)()
+
+--========================================================
+-- START
+--========================================================
+local Settings = Window:CreateConfigTab("Settings")
+Settings:AddSection("NEXUS")
+Settings:AddButton({ Name = "Close NEXUS", Confirm = "Close NEXUS and undo its changes?",
+	Callback = function() Window:Destroy() end })
+
+refreshBoard()
+if restoreSession then Library:LoadConfig("session") else Library:LoadAutoload() end
+notify("NEXUS v3 loaded", "Press Q to hide the window.", "Success")
