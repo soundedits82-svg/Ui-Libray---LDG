@@ -1,5 +1,5 @@
 --[[
-	LiquidGlass UI Library v3.0
+	LiquidGlass UI Library v4.0 (clear glass)
 
 	Elements : Toggle, Button, Slider, Dropdown, TextBox, Keybind, ColorPicker,
 	           Segmented, ProgressBar, Label, Paragraph, Section (collapsible), Divider
@@ -23,8 +23,8 @@ local GuiService = game:GetService("GuiService")
 local LocalPlayer = Players.LocalPlayer
 
 local Library = {
-	Flags = {}, Setters = {}, Windows = {}, Version = "3.0.0",
-	Folder = "LiquidGlass", ReducedMotion = false,
+	Flags = {}, Setters = {}, Windows = {}, Version = "4.0.0",
+	Folder = "LiquidGlass", ReducedMotion = false, Refraction = true,
 }
 
 ------------------------------------------------------------------ themes
@@ -37,6 +37,7 @@ local function theme(glass, glassT, text, sub, a1, a2, off, shadeT, rowT, hoverT
 end
 
 Library.Themes = {
+	Clear = theme(C(235, 242, 255), 0.9, C(255, 255, 255), C(226, 233, 246), C(72, 140, 255), C(150, 120, 255), C(120, 130, 150), 0.82, 0.93, 0.87),
 	Dark = theme(C(46, 50, 58), 0.38, C(246, 248, 255), C(184, 192, 212), C(112, 170, 255), C(178, 128, 255), C(78, 84, 104), 0.6, 0.94, 0.88),
 	Light = theme(C(236, 241, 250), 0.3, C(22, 26, 38), C(74, 82, 106), C(30, 108, 240), C(128, 76, 240), C(150, 158, 180), 0.9, 0.5, 0.3),
 	Midnight = theme(C(12, 14, 24), 0.28, C(232, 236, 255), C(148, 156, 190), C(124, 132, 255), C(90, 200, 255), C(46, 50, 76), 0.55, 0.95, 0.89),
@@ -49,11 +50,11 @@ local Theme = { Danger = C(255, 95, 110), Warn = C(255, 190, 80), Success = C(80
 Library.Theme = Theme
 local accentOverride = {}
 local function applyTheme(name)
-	for k, v in pairs(Library.Themes[name] or Library.Themes.Dark) do Theme[k] = v end
+	for k, v in pairs(Library.Themes[name] or Library.Themes.Clear) do Theme[k] = v end
 	for k, v in pairs(accentOverride) do Theme[k] = v end
-	Library.CurrentTheme = Library.Themes[name] and name or "Dark"
+	Library.CurrentTheme = Library.Themes[name] and name or "Clear"
 end
-applyTheme("Dark")
+applyTheme("Clear")
 
 -- every themed instance registers a painter, so themes can change at runtime
 local painters = {}
@@ -137,6 +138,22 @@ local function Pad(l, t, r, b)
 		PaddingRight = UDim.new(0, r), PaddingBottom = UDim.new(0, b),
 	})
 end
+
+local function Lens(parent, radius, strong)
+	Rim(parent, strong and 1.6 or 1.1)
+	for i, spec in ipairs(strong and { { 2, 5, 0.86 }, { 7, 8, 0.93 }, { 15, 10, 0.97 } } or { { 2, 3, 0.9 } }) do
+		local ring = New("Frame", { Name = "Lens" .. i, BackgroundTransparency = 1, Position = UDim2.fromOffset(spec[1], spec[1]),
+			Size = UDim2.new(1, -spec[1] * 2, 1, -spec[1] * 2), Parent = parent },
+			{ New("UICorner", { CornerRadius = UDim.new(0, math.max(radius - spec[1], 4)) }) })
+		local stroke = Stroke(spec[3], spec[2])
+		New("UIGradient", { Rotation = 90, Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0),
+			NumberSequenceKeypoint.new(0.3, 0.85), NumberSequenceKeypoint.new(0.75, 0.8), NumberSequenceKeypoint.new(1, 0.15) }),
+			Parent = stroke })
+		stroke.Parent = ring
+	end
+end
+
+local function Spring(obj, props, time) return Tween(obj, props, time or 0.5, BACK) end
 
 local function List(gap, horizontal)
 	return New("UIListLayout", {
@@ -284,11 +301,12 @@ function Library:_Backdrop(gui, radius, shown)
 	if not Backdrop.Enabled then return { Destroy = function() end } end
 	startBackdrop()
 	local parts = {}
-	for i = 1, 3 do
+	for i = 1, 5 do
 		parts[i] = New("Part", {
 			Name = "LGBlur", Anchored = true, CanCollide = false, CanTouch = false, CanQuery = false,
 			CastShadow = false, Locked = true, Material = Enum.Material.Glass, Color = BLACK, Transparency = 1,
-		}, { New("SpecialMesh", { MeshType = Enum.MeshType.Brick, Offset = Vector3.new(0, 0, -0.000001) }) })
+		}, i <= 3 and { New("SpecialMesh", { MeshType = Enum.MeshType.Brick, Offset = Vector3.new(0, 0, -0.000001) }) } or nil)
+		if i > 3 then parts[i].Shape = Enum.PartType.Cylinder end
 	end
 	local e = {}
 	function e:_update(cam)
@@ -303,6 +321,14 @@ function Library:_Backdrop(gui, radius, shown)
 		placeRect(parts[1], cam, pos.X + r, pos.Y, size.X - 2 * r, size.Y)
 		placeRect(parts[2], cam, pos.X, pos.Y + r, r, size.Y - 2 * r)
 		placeRect(parts[3], cam, pos.X + size.X - r, pos.Y + r, r, size.Y - 2 * r)
+		for i = 4, 5 do
+			local edge = math.min(22, r)
+			local y = i == 4 and pos.Y + edge / 2 or pos.Y + size.Y - edge / 2
+			placeRect(parts[i], cam, pos.X + r, y - edge / 2, math.max(size.X - 2 * r, 1), edge)
+			local p = parts[i]
+			p.Size = Vector3.new(p.Size.X, p.Size.Y, p.Size.Y)
+			p.Transparency = Library.Refraction and 0.96 or 1
+		end
 		return true
 	end
 	function e:Destroy()
@@ -432,7 +458,7 @@ function Library:Notify(o)
 	local card = New("CanvasGroup", {
 		Position = UDim2.new(1, 60, 0, 0), Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
 		GroupTransparency = 1, Parent = outer,
-	}, { Corner(14), Pad(14, 11, 14, 12), List(5) })
+	}, { Corner(26), Pad(20, 13, 20, 14), List(5) })
 	Paint(card, function() card.BackgroundColor3 = Theme.Glass card.BackgroundTransparency = Theme.GlassT - 0.15 end)
 	Rim(card)
 	Label(card, o.Title or "Notification", { LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 16), Font = Enum.Font.GothamBold }, key)
@@ -477,7 +503,11 @@ end
 local function Row(parent, height)
 	local row = New("Frame", {
 		Size = UDim2.new(1, 0, 0, height), BorderSizePixel = 0, Parent = parent,
-	}, { Corner(12), Stroke(0.9, 1) })
+	}, { Corner(20) })
+	Rim(row, 1)
+	local lift = New("UIScale", { Parent = row })
+	row.MouseEnter:Connect(function() Spring(lift, { Scale = 1.012 }, 0.35) end)
+	row.MouseLeave:Connect(function() Spring(lift, { Scale = 1 }, 0.35) end)
 	Paint(row, function() row.BackgroundColor3 = WHITE row.BackgroundTransparency = Theme.RowT end)
 	row.MouseEnter:Connect(function() Tween(row, { BackgroundTransparency = Theme.RowHoverT }, 0.18) end)
 	row.MouseLeave:Connect(function() Tween(row, { BackgroundTransparency = Theme.RowT }, 0.25) end)
@@ -518,7 +548,7 @@ local function BuildElements(Window, tab, page)
 			el.Disabled = v and true or false
 			if v and not overlay then
 				overlay = Hit(frame, { ZIndex = 20, BackgroundColor3 = BLACK, BackgroundTransparency = 0.6 })
-				Corner(12).Parent = overlay
+				Corner(20).Parent = overlay
 			elseif not v and overlay then
 				overlay:Destroy()
 				overlay = nil
@@ -587,7 +617,7 @@ local function BuildElements(Window, tab, page)
 
 	local function textBlock(title, content)
 		local row = New("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-			BorderSizePixel = 0, Parent = page }, { Corner(12), Pad(14, 11, 14, 12), List(4) })
+			BorderSizePixel = 0, Parent = page }, { Corner(20), Pad(14, 11, 14, 12), List(4) })
 		Paint(row, function() row.BackgroundColor3 = WHITE row.BackgroundTransparency = Theme.RowT end)
 		local t = title and Label(row, title, { LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 18), Font = Enum.Font.GothamBold })
 		local c = Label(row, content, { LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 0),
@@ -998,6 +1028,42 @@ local function BuildElements(Window, tab, page)
 		return el
 	end
 
+	function tab:AddRating(o)
+		o = o or {}
+		local row = Row(page, 76)
+		local el = element(row, o)
+		local changed = bind(el, o)
+		local value = 0
+		local big = Label(row, "", { Position = UDim2.fromOffset(20, 10), Size = UDim2.fromOffset(80, 36),
+			Font = Enum.Font.GothamBold, TextSize = 34 })
+		Label(row, o.Name or "Rating", { Position = UDim2.fromOffset(20, 49), Size = UDim2.fromOffset(100, 16), TextSize = 11 }, "SubText")
+		local fills = {}
+		for i = 1, 5 do
+			local star = New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -16 - (5 - i) * 44, 0.5, 0),
+				Size = UDim2.fromOffset(40, 40), BackgroundTransparency = 1, Text = "★", TextSize = 40,
+				TextColor3 = C(52, 52, 56), Font = Enum.Font.GothamBold, Parent = row })
+			local gold = New("TextLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "★", TextSize = 40,
+				TextColor3 = C(255, 150, 10), Font = Enum.Font.GothamBold, Parent = star })
+			fills[i] = New("UIGradient", { Parent = gold })
+			star.MouseButton1Click:Connect(function() el:Set(i) end)
+		end
+		function el:Get() return value end
+		function el:Set(v, silent)
+			value = math.clamp(tonumber(v) or 0, 0, 5)
+			big.Text = string.format("%.1f", value)
+			for i, grad in ipairs(fills) do
+				local a = math.clamp(value - (i - 1), 0, 1)
+				local t = a >= 1 and 0 or a <= 0 and 1 or nil
+				grad.Transparency = t and NumberSequence.new(t) or NumberSequence.new({ NumberSequenceKeypoint.new(0, 0),
+					NumberSequenceKeypoint.new(a, 0), NumberSequenceKeypoint.new(math.min(a + 0.001, 0.9999), 1),
+					NumberSequenceKeypoint.new(1, 1) })
+			end
+			changed(value, silent)
+		end
+		el:Set(o.Default or 0, true)
+		return el
+	end
+
 	function tab:AddProgressBar(o)
 		o = o or {}
 		local row = Row(page, 52)
@@ -1026,7 +1092,7 @@ end
 function Library:CreateWindow(o)
 	o = o or {}
 	accentOverride = { Accent = o.Accent, Accent2 = o.Accent2 }
-	Library:SetTheme(o.Theme or "Dark")
+	Library:SetTheme(o.Theme or "Clear")
 	Backdrop.Enabled = o.Acrylic ~= false
 	Backdrop.Depth = o.BlurDepth or Backdrop.Depth
 	ensureInput()
@@ -1074,12 +1140,12 @@ function Library:CreateWindow(o)
 		tip.Position = UDim2.fromOffset(p.X + 8, p.Y - 2)
 	end
 
-	local RADIUS = 18
+	local RADIUS = 36
 	local main = New("CanvasGroup", { Name = "Main", AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5), BorderSizePixel = 0, GroupTransparency = 1, Parent = gui }, { Corner(RADIUS) })
 	Paint(main, function() main.BackgroundColor3, main.BackgroundTransparency = Theme.Glass, Theme.GlassT end)
 	local pop = New("UIScale", { Scale = 0.92, Parent = main })
-	Rim(main, 1.4)
+	Lens(main, RADIUS, true)
 
 	local sheen = New("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = WHITE, BorderSizePixel = 0,
 		ZIndex = 0, Parent = main }, { Corner(RADIUS), New("UIGradient", { Rotation = 40,
@@ -1116,12 +1182,21 @@ function Library:CreateWindow(o)
 		end)
 	end
 
-	local top = New("Frame", { Size = UDim2.new(1, 0, 0, 48), BackgroundTransparency = 1, Parent = main })
-	local title = Label(top, o.Title or "Liquid Glass", { Position = UDim2.fromOffset(20, 0),
-		Size = UDim2.new(1, -120, 1, 0), Font = Enum.Font.GothamBold, TextSize = 15, TextTruncate = Enum.TextTruncate.AtEnd })
+	local top = New("Frame", { Size = UDim2.new(1, 0, 0, 62), BackgroundTransparency = 1, Parent = main })
+	local word = New("Frame", { Position = UDim2.fromOffset(28, o.Subtitle and 12 or 20), Size = UDim2.new(1, -250, 0, 24),
+		BackgroundTransparency = 1, ClipsDescendants = true, Parent = top }, { List(0, true) })
+	local count = 0
+	for _, code in utf8.codes(o.Title or "Liquid Glass") do
+		local char = utf8.char(code)
+		count += 1
+		local slot = New("Frame", { LayoutOrder = count, BackgroundTransparency = 1, Size = UDim2.fromOffset(char == " " and 6 or 0, 24),
+			AutomaticSize = Enum.AutomaticSize.X, Parent = word })
+		local letter = Label(slot, char, { Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X,
+			Position = UDim2.fromOffset(0, 26), Font = Enum.Font.GothamBold, TextSize = 21 })
+		task.delay(0.15 + count * 0.04, function() Spring(letter, { Position = UDim2.fromOffset(0, 0) }, 0.55) end)
+	end
 	if o.Subtitle then
-		title.Position, title.Size = UDim2.fromOffset(20, 7), UDim2.new(1, -120, 0, 18)
-		Label(top, o.Subtitle, { Position = UDim2.fromOffset(20, 26), Size = UDim2.new(1, -120, 0, 14), TextSize = 11 }, "SubText")
+		Label(top, o.Subtitle, { Position = UDim2.fromOffset(28, 38), Size = UDim2.new(1, -250, 0, 14), TextSize = 11 }, "SubText")
 	end
 	local function topButton(text, color, x)
 		local sz = IS_MOBILE and 30 or 24
@@ -1131,22 +1206,28 @@ function Library:CreateWindow(o)
 		Corner(999).Parent = b
 		return b
 	end
-	local closeBtn = topButton("×", Theme.Danger, -16)
-	local minBtn = topButton("–", Theme.Warn, IS_MOBILE and -54 or -48)
+	local closeBtn = topButton("×", Theme.Danger, -26)
+	local minBtn = topButton("–", Theme.Warn, IS_MOBILE and -64 or -58)
 
-	local side = New("Frame", { Position = UDim2.fromOffset(10, 56), BorderSizePixel = 0, Parent = main }, { Corner(14) })
-	Paint(side, function() side.BackgroundColor3, side.BackgroundTransparency = WHITE, Theme.RowT + 0.01 end)
-	local search = New("TextBox", { Position = UDim2.fromOffset(6, 6), Size = UDim2.new(1, -12, 0, 28), Text = "",
-		PlaceholderText = "Search", ClearTextOnFocus = false, Font = Enum.Font.Gotham, TextSize = TEXT - 1,
-		ClipsDescendants = true, BorderSizePixel = 0, Parent = side }, { Corner(9) })
+	local search = New("TextBox", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -100, 0.5, 0),
+		Size = UDim2.fromOffset(120, 30), Text = "", PlaceholderText = "Search", ClearTextOnFocus = false,
+		Font = Enum.Font.Gotham, TextSize = TEXT - 1, ClipsDescendants = true, BorderSizePixel = 0, Parent = top }, { Corner(999) })
+	Rim(search, 1)
 	Paint(search, function()
-		search.BackgroundColor3, search.BackgroundTransparency = Theme.Shade, Theme.ShadeT
+		search.BackgroundColor3, search.BackgroundTransparency = WHITE, 0.9
 		search.TextColor3, search.PlaceholderColor3 = Theme.Text, Theme.SubText
 	end)
 	search:GetPropertyChangedSignal("Text"):Connect(function() query = string.lower(search.Text) Window:_Refresh() end)
-	local tabList = New("ScrollingFrame", { Position = UDim2.fromOffset(0, 36), Size = UDim2.new(1, 0, 1, -36),
+	local dock = New("Frame", { AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -14),
+		Size = UDim2.new(1, -48, 0, 50), BorderSizePixel = 0, Parent = main }, { Corner(999) })
+	Paint(dock, function() dock.BackgroundColor3, dock.BackgroundTransparency = WHITE, 0.9 end)
+	Lens(dock, 25)
+	local tabList = New("ScrollingFrame", { Position = UDim2.fromOffset(6, 5), Size = UDim2.new(1, -12, 1, -10),
 		BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 0, CanvasSize = UDim2.new(),
-		AutomaticCanvasSize = Enum.AutomaticSize.Y, Parent = side }, { Pad(6, 4, 6, 6), List(5) })
+		ScrollingDirection = Enum.ScrollingDirection.X, Parent = dock }, { Corner(999) })
+	local bubble = New("Frame", { Size = UDim2.fromOffset(104, 40), BackgroundColor3 = WHITE,
+		BackgroundTransparency = 0.78, BorderSizePixel = 0, Parent = tabList }, { Corner(999) })
+	Rim(bubble, 1.2)
 	local pages = New("Frame", { BackgroundTransparency = 1, Parent = main })
 
 	local winW = o.Size and o.Size.X.Offset or 600
@@ -1157,11 +1238,9 @@ function Library:CreateWindow(o)
 		local maxW, maxH = math.floor(vp.X * 0.96), math.floor(vp.Y * 0.9)
 		local w = math.clamp(winW, math.min(340, maxW), maxW)
 		local h = math.clamp(winH, math.min(240, maxH), maxH)
-		local sideW = w < 520 and 100 or 138
 		main.Size = UDim2.fromOffset(w, h)
-		side.Size = UDim2.new(0, sideW, 1, -66)
-		pages.Position = UDim2.fromOffset(sideW + 18, 56)
-		pages.Size = UDim2.new(1, -(sideW + 28), 1, -66)
+		pages.Position = UDim2.fromOffset(24, 68)
+		pages.Size = UDim2.new(1, -48, 1, -140)
 	end
 	applyLayout()
 	Window:_Connect(gui:GetPropertyChangedSignal("AbsoluteSize"), applyLayout)
@@ -1193,7 +1272,7 @@ function Library:CreateWindow(o)
 		tip.Visible = false
 		if v then main.Visible = true end
 		Tween(main, { GroupTransparency = v and 0 or 1 }, 0.3)
-		Tween(pop, { Scale = v and 1 or 0.93 }, 0.35)
+		Tween(pop, { Scale = v and 1 or 0.85 }, v and 0.55 or 0.3, v and BACK or QUINT)
 		if not v then task.delay(0.32, function() if my == token then main.Visible = false end end) end
 	end
 	function Window:Toggle() Window:SetVisible(not Window.Visible) end
@@ -1314,31 +1393,25 @@ function Library:CreateWindow(o)
 
 	function Window:CreateTab(name, icon)
 		local tab = { Name = name or "Tab" }
-		local btn = Hit(tabList, { LayoutOrder = #Window.Tabs + 1, Size = UDim2.new(1, 0, 0, IS_MOBILE and 40 or 36),
-			BackgroundColor3 = WHITE })
-		Corner(11).Parent = btn
-		local x = icon and 34 or 12
-		local bar = New("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 4, 0.5, 0),
-			BorderSizePixel = 0, Parent = btn }, { Corner(999) })
-		local ico
+		local index = #Window.Tabs
+		local btn = Hit(tabList, { Position = UDim2.fromOffset(index * 104, 0), Size = UDim2.fromOffset(104, 40), ZIndex = 2 })
+		tabList.CanvasSize = UDim2.fromOffset((index + 1) * 104, 0)
+		local x = icon and 30 or 6
 		if icon then
-			ico = New("ImageLabel", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 12, 0.5, 0),
-				Size = UDim2.fromOffset(16, 16), BackgroundTransparency = 1, Image = icon, Parent = btn })
+			New("ImageLabel", { Position = UDim2.fromOffset(10, 12), Size = UDim2.fromOffset(16, 16),
+				BackgroundTransparency = 1, Image = icon, ZIndex = 2, Parent = btn })
 		end
 		local lbl = Label(btn, tab.Name, { Position = UDim2.fromOffset(x, 0), Size = UDim2.new(1, -(x + 6), 1, 0),
-			TextTruncate = Enum.TextTruncate.AtEnd })
+			TextXAlignment = Enum.TextXAlignment.Center, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 2 })
 		local page = New("ScrollingFrame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
 			BorderSizePixel = 0, ScrollBarThickness = IS_MOBILE and 4 or 3, ScrollBarImageTransparency = 0.6,
 			AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(),
 			ScrollingDirection = Enum.ScrollingDirection.Y, Visible = false, Parent = pages }, { Pad(2, 2, 8, 10), List(8) })
 		local function paint()
 			local on = Window.Current == tab
-			btn.BackgroundTransparency = on and Theme.RowHoverT - 0.04 or 1
 			lbl.TextColor3 = on and Theme.Text or Theme.SubText
+			lbl.Font = on and Enum.Font.GothamBold or Enum.Font.GothamMedium
 			page.Visible = on
-			bar.BackgroundColor3 = Theme.Accent
-			Tween(bar, { Size = UDim2.fromOffset(3, on and 16 or 0) }, 0.3, BACK)
-			if ico then ico.ImageColor3 = on and Theme.Accent or Theme.SubText end
 		end
 		Paint(btn, paint)
 		tab._paint = paint
@@ -1348,8 +1421,16 @@ function Library:CreateWindow(o)
 			Window.Current = tab
 			if prev then prev._paint() end
 			paint()
-			page.Position = UDim2.fromOffset(0, 10)
-			Tween(page, { Position = UDim2.fromOffset(0, 0) }, 0.35)
+			-- stretch like a droplet, then settle
+			Tween(bubble, { Size = UDim2.fromOffset(104 + 34, 34), Position = UDim2.fromOffset(index * 104 - 17, 3) }, 0.16, QUAD)
+			task.delay(0.15, function()
+				if Window.Current == tab then
+					Spring(bubble, { Size = UDim2.fromOffset(104, 40), Position = UDim2.fromOffset(index * 104, 0) }, 0.45)
+				end
+			end)
+			Tween(tabList, { CanvasPosition = Vector2.new(math.max(0, index * 104 - 180), 0) }, 0.45)
+			page.Position = UDim2.fromOffset(0, 18)
+			Spring(page, { Position = UDim2.fromOffset(0, 0) }, 0.5)
 		end
 		btn.MouseButton1Click:Connect(function() tab:Select() end)
 		BuildElements(Window, tab, page)
