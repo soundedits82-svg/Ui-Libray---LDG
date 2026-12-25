@@ -92,9 +92,9 @@ end
 	-- things that start an action, or lists that change every game
 	local skip = {}
 	for _, name in ipairs({ "Player", "Recent prompts", "Say again", "Saved", "Tool", "Spectate",
-		"Follow 15 studs below", "Record", "Enable flight", "Takeoff", "Hover", "Forward", "Land",
+		"Follow 15 studs below", "Keep arm down", "Record", "Enable flight", "Takeoff", "Hover", "Forward", "Land",
 		"Watch + tool on them (only you see it)", "Walk follow (others see it)", "Freeze my animations",
-		"Lock to the Body spot above" }) do
+		"Lock to the Body spot above", "FE body lock (stiff pose)" }) do
 		skip[name] = true
 	end
 
@@ -1270,8 +1270,7 @@ local function placeTool()
 	placing = true
 	local ok, err = pcall(function()
 		if tool.Parent ~= character then h:EquipTool(tool) end
-		armToggle:Set(true)
-		task.wait(0.5)
+		task.wait(0.3)
 		local hand = character:FindFirstChild("RightHand") or character:FindFirstChild("Right Arm")
 		local weld = hand:WaitForChild("RightGrip", 2)
 		local part
@@ -1299,16 +1298,16 @@ ToolTab:AddSection("Place your tool")
 ToolTab:AddLabel("The tool still follows your right hand, so it can sway as your arm moves. Stand still when you press Attach.")
 ToolTab:AddDropdown({ Name = "Body spot", Flag = "toolSpot", Default = spot,
 	Options = { "Head", "Torso", "Back", "Left hand", "Right hand", "Left foot", "Right foot" },
-	Callback = function(v) spot = v or spot end })
+	Callback = function(v) spot = v or spot ENV.NexusPad.pose = nil end })
 for i, axis in ipairs({ "Left / right", "Down / up", "Front / back" }) do
 	ToolTab:AddSlider({ Name = axis, Flag = "toolMove" .. i, Min = -5, Max = 5, Increment = 0.25, Default = 0,
-		Callback = function(v) move[i] = v end })
+		Callback = function(v) move[i] = v ENV.NexusPad.pose = nil end })
 end
 for i, axis in ipairs({ "Tilt", "Spin", "Roll" }) do
 	ToolTab:AddSlider({ Name = axis, Flag = "toolTurn" .. i, Min = -180, Max = 180, Increment = 15, Default = 0,
-		Callback = function(v) turn[i] = v end })
+		Callback = function(v) turn[i] = v ENV.NexusPad.pose = nil end })
 end
-armToggle = ToolTab:AddToggle({ Name = "Keep arm down", Flag = "toolArm",
+armToggle = ToolTab:AddToggle({ Name = "Keep arm down", Flag = "__toolArm",
 	Callback = function(v) armDown = v end })
 ToolTab:AddButton({ Name = "Attach tool here", Callback = placeTool })
 ToolTab:AddButton({ Name = "Reset tool grip", Callback = function()
@@ -1324,9 +1323,10 @@ local frameLabel
 
 local function showFrames() frameLabel:Set("Frames saved: " .. #frameList) end
 
-local function stopToolAnimation()
+local function stopToolAnimation(restore)
 	playToken += 1
-	if previewGrip then
+	if restore == true and ENV.NexusPad then ENV.NexusPad.pose = nil end
+	if restore == true and previewGrip then
 		if previewGrip.weld.Parent then previewGrip.weld.C1 = previewGrip.original end
 		previewGrip = nil
 	end
@@ -1341,8 +1341,7 @@ local function buildGrips()
 		return
 	end
 	if #frameList < 2 then notify("Tool animation", "Add at least two frames.", "Warning") return end
-	armToggle:Set(true)
-	task.wait(0.5)
+	task.wait(0.3)
 	local hand = character:FindFirstChild("RightHand") or character:FindFirstChild("Right Arm")
 	local weld = hand and hand:FindFirstChild("RightGrip")
 	if not weld then return end
@@ -1361,13 +1360,18 @@ local function preview()
 	local token = playToken
 	local grips, tool, weld = buildGrips()
 	if not grips or token ~= playToken then return end
-	previewGrip = { weld = weld, original = weld.C1 }
+	if not (previewGrip and previewGrip.weld == weld) then
+		previewGrip = { weld = weld, original = weld.C1 } -- remembered for Reset tool grip
+	end
 	local i = 1
 	while alive and token == playToken and weld.Parent do
 		local from, to, t = grips[i], grips[i % #grips + 1], 0
 		while t < 1 and token == playToken and weld.Parent do
 			t = math.min(1, t + RunService.Heartbeat:Wait() / 0.35)
-			if token == playToken then weld.C1 = from:Lerp(to, t) end
+			if token == playToken then
+				ENV.NexusPad.pose = { token = token, a = frameList[i], b = frameList[i % #grips + 1], t = t }
+				if not ENV.NexusPad.lockDriving then weld.C1 = from:Lerp(to, t) end
+			end
 		end
 		i = i % #grips + 1
 	end
@@ -1378,14 +1382,17 @@ local function playForEveryone()
 	local token = playToken
 	local grips, tool = buildGrips()
 	if not grips then return end
+	ENV.NexusPad.stepping = token
 	local i = 1
 	while alive and token == playToken and tool.Parent == LocalPlayer.Character and not placing do
 		placing = true
+		ENV.NexusPad.pose = { a = frameList[i], b = frameList[i], t = 0 }
 		pcall(regrip, tool, grips[i])
 		placing = false
 		i = i % #grips + 1
 		task.wait(0.3)
 	end
+	if ENV.NexusPad.stepping == token then ENV.NexusPad.stepping = nil end
 end
 
 ToolTab:AddSection("Tool animation")
@@ -1401,12 +1408,12 @@ ToolTab:AddButton({ Name = "Smooth preview (only you)", Callback = preview })
 ToolTab:AddButton({ Name = "Play for everyone (choppy)", Callback = playForEveryone })
 ToolTab:AddButton({ Name = "Stop animation", Callback = stopToolAnimation })
 ToolTab:AddButton({ Name = "Clear frames", Callback = function()
-	stopToolAnimation()
+	stopToolAnimation(true)
 	table.clear(frameList)
 	showFrames()
 end })
-stopReset = function() stopToolAnimation() task.wait(0.6) end
-onCleanup(stopToolAnimation)
+stopReset = function() stopToolAnimation(true) task.wait(0.6) end
+onCleanup(function() stopToolAnimation(true) end)
 
 --========================================================
 -- TOOL EDITOR: drag or type any value, no min/max
@@ -1467,7 +1474,7 @@ local function closeEditor()
 		if track.IsPlaying then track:AdjustSpeed(speed) end
 	end
 	local _, _, weld = editorTool()
-	if weld and weld == e.weld then weld.C1 = e.rest end
+	if weld and weld == e.weld and not ENV.NexusPad.pose then weld.C1 = e.rest end
 	if e.root.Parent then e.root.Anchored = false end
 	workspace.CurrentCamera.CameraType = e.cameraType
 	resetCamera()
@@ -1483,8 +1490,7 @@ local function openEditor()
 		notify("Editor", "Hold a tool first.", "Warning")
 		return
 	end
-	armToggle:Set(true)
-	task.wait(0.5)
+	task.wait(0.3)
 	local tool, _, weld = editorTool()
 	if not tool or editor then return end
 
@@ -1648,7 +1654,7 @@ local function openEditor()
 		showFrames()
 		if e.index > 0 then loadFrame(e.index) else showEdit() end
 	end } })
-	row({ { "Test anim", function() task.spawn(preview) end }, { "Stop", function() showEdit() end } })
+	row({ { "Test anim", function() task.spawn(preview) end }, { "Stop", function() stopToolAnimation() end } })
 	row({ { "Re-equip", function()
 		local grip, _, held = editorGrip()
 		if not grip or placing then return end
@@ -2191,7 +2197,8 @@ end)()
 
 	-- counters the arm movement every frame, so nothing needs freezing
 	keep(RunService.Heartbeat, function()
-		if not lock or editor or placing then return end
+		ENV.NexusPad.lockDriving = false
+		if not lock or editor or placing or ENV.NexusPad.stepping == playToken then return end
 		local character = LocalPlayer.Character
 		if not character or lock.tool.Parent ~= character then return end
 		local hand = character:FindFirstChild("RightHand") or character:FindFirstChild("Right Arm")
@@ -2203,7 +2210,19 @@ end)()
 		local offset = CFrame.new(move[1], move[2] + (lock.spot == "Head" and 1.5 or 0),
 			move[3] + (lock.spot == "Back" and 1 or 0))
 			* CFrame.Angles(math.rad(turn[1]), math.rad(turn[2]), math.rad(turn[3]))
-		weld.C1 = (part.CFrame * offset):ToObjectSpace(hand.CFrame * weld.C0)
+		local goal = part.CFrame * offset
+		-- while your tool animation plays, it decides the position and the lock keeps it on your body
+		local pose = ENV.NexusPad.pose
+		if pose and pose.a and pose.b then
+			local function at(frame)
+				local body
+				for _, name in ipairs(spots[frame.spot]) do body = body or character:FindFirstChild(name) end
+				return (body or part).CFrame * frame.offset
+			end
+			goal = at(pose.a):Lerp(at(pose.b), pose.t)
+		end
+		ENV.NexusPad.lockDriving = true
+		weld.C1 = goal:ToObjectSpace(hand.CFrame * weld.C0)
 	end)
 
 	local function toolNames()
@@ -2228,6 +2247,48 @@ end)()
 		if not v then unlock() return end
 		if not attach(findTool(chosen), spot) then lockToggle:Set(false, true) end
 	end })
+
+	-- FE BODY LOCK: with no animations the hand cannot move against the torso, so the
+	-- normal tool weld behaves like a weld to any body part. Animation stops replicate.
+	local stiff, stoppedAnimate = false, nil
+
+	local function releaseBody()
+		stiff = false
+		if stoppedAnimate and stoppedAnimate.Parent then stoppedAnimate.Disabled = false end
+		stoppedAnimate = nil
+	end
+
+	keep(RunService.Stepped, function()
+		if not stiff then return end
+		local h = getHumanoid()
+		local animator = h and h:FindFirstChildOfClass("Animator")
+		for _, track in ipairs(animator and animator:GetPlayingAnimationTracks() or {}) do
+			track:Stop(0)
+		end
+	end)
+
+	ToolTab:AddToggle({ Name = "FE body lock (stiff pose)", Flag = "__feLock",
+		Description = "Others see it. Your body stays stiff while on.",
+		Callback = function(v)
+			if not v then
+				releaseBody()
+				resetTools()
+				return
+			end
+			lockToggle:Set(false)
+			stopToolAnimation(true)
+			local character = LocalPlayer.Character
+			local animate = character and character:FindFirstChild("Animate")
+			if animate and animate:IsA("LocalScript") and not animate.Disabled then
+				animate.Disabled = true
+				stoppedAnimate = animate
+			end
+			stiff = true
+			task.wait(0.4) -- let the arm settle before measuring
+			if stiff then placeTool() end
+		end })
+	keep(LocalPlayer.CharacterAdded, releaseBody)
+	onCleanup(releaseBody)
 
 	-- JARVIS
 	local enabled, others, working = false, false, false
@@ -2318,6 +2379,267 @@ Settings:AddSection("NEXUS")
 Settings:AddButton({ Name = "Close NEXUS", Confirm = "Close NEXUS and undo its changes?",
 	Callback = function() Window:Destroy() end })
 
+
+--========================================================
+-- R6 CUSTOM POSE EDITOR
+-- Custom Motor6D pose is a local preview/hold.
+-- FE playback uses a published R6 animation on the existing Animator.
+--========================================================
+;(function()
+	local tab = Window:CreateTab("R6 Pose")
+
+	local jointNames = {
+		"RootJoint",
+		"Neck",
+		"Right Shoulder",
+		"Left Shoulder",
+		"Right Hip",
+		"Left Hip",
+	}
+	local axisNames = { "X", "Y", "Z" }
+	local angles = {}
+	local poseSliders = {}
+	for _, jointName in ipairs(jointNames) do
+		angles[jointName] = { X = 0, Y = 0, Z = 0 }
+	end
+
+	local poseActive = false
+	local poseMotors = {}
+	local originalTransforms = {}
+	local animateScript = nil
+	local animateWasEnabled = false
+	local feTrack = nil
+	local feAnimation = nil
+	local feAnimationId = ""
+
+	local function getR6Parts()
+		local character = LocalPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if not (character and humanoid) then
+			return nil, nil, "Character is not ready."
+		end
+		if humanoid.RigType ~= Enum.HumanoidRigType.R6 then
+			return nil, nil, "R6 only. This character is R15."
+		end
+
+		local found = {}
+		for _, descendant in ipairs(character:GetDescendants()) do
+			if descendant:IsA("Motor6D") and table.find(jointNames, descendant.Name) then
+				found[descendant.Name] = descendant
+			end
+		end
+		for _, jointName in ipairs(jointNames) do
+			if not found[jointName] then
+				return nil, nil, "Missing R6 joint: " .. jointName
+			end
+		end
+		return character, found
+	end
+
+	local function stopLocalPose()
+		poseActive = false
+		for name, motor in pairs(poseMotors) do
+			if motor and motor.Parent and originalTransforms[name] then
+				motor.Transform = originalTransforms[name]
+			end
+		end
+		table.clear(poseMotors)
+		table.clear(originalTransforms)
+
+		if animateScript and animateScript.Parent and animateWasEnabled then
+			animateScript.Disabled = false
+		end
+		animateScript = nil
+		animateWasEnabled = false
+	end
+
+	local function applyLocalPose()
+		if not poseActive then return end
+		for _, jointName in ipairs(jointNames) do
+			local motor = poseMotors[jointName]
+			if motor and motor.Parent then
+				local a = angles[jointName]
+				motor.Transform = originalTransforms[jointName]
+					* CFrame.Angles(math.rad(a.X), math.rad(a.Y), math.rad(a.Z))
+			end
+		end
+	end
+
+	local function startLocalPose()
+		local _, motors, err = getR6Parts()
+		if not motors then
+			notify("R6 Pose", err, "Warning")
+			return
+		end
+
+		stopLocalPose()
+		local character = LocalPlayer.Character
+		local animate = character and character:FindFirstChild("Animate")
+		if animate and animate:IsA("LocalScript") and not animate.Disabled then
+			animateScript = animate
+			animateWasEnabled = true
+			animate.Disabled = true
+		end
+
+		for _, jointName in ipairs(jointNames) do
+			local motor = motors[jointName]
+			poseMotors[jointName] = motor
+			originalTransforms[jointName] = motor.Transform
+		end
+
+		local humanoid = getHumanoid()
+		local animator = humanoid and humanoid:FindFirstChildOfClass("Animator")
+		for _, track in ipairs(animator and animator:GetPlayingAnimationTracks() or {}) do
+			track:Stop(0.1)
+		end
+
+		poseActive = true
+		applyLocalPose()
+		notify("R6 Pose", "Custom pose is active locally. Other players will not see these joint offsets.", "Success")
+	end
+
+	local function stopFEAnimation()
+		if feTrack then
+			pcall(function() feTrack:Stop(0.15) end)
+			feTrack = nil
+		end
+		if feAnimation then
+			feAnimation:Destroy()
+			feAnimation = nil
+		end
+	end
+
+	local function playFEAnimation()
+		stopFEAnimation()
+		local _, _, err = getR6Parts()
+		if err then
+			notify("FE R6 Animation", err, "Warning")
+			return
+		end
+
+		local id = tostring(feAnimationId):match("%d+")
+		if not id then
+			notify("FE R6 Animation", "Enter a published R6 animation asset ID first.", "Warning")
+			return
+		end
+
+		stopLocalPose()
+
+		local humanoid = getHumanoid()
+		local animator = humanoid and humanoid:FindFirstChildOfClass("Animator")
+		if not animator then
+			notify("FE R6 Animation", "No existing Animator found. FE replication requires an Animator created by the server.", "Warning")
+			return
+		end
+
+		feAnimation = Instance.new("Animation")
+		feAnimation.AnimationId = "rbxassetid://" .. id
+
+		local ok, trackOrError = pcall(function()
+			return animator:LoadAnimation(feAnimation)
+		end)
+		if not ok or not trackOrError then
+			stopFEAnimation()
+			notify("FE R6 Animation", "Roblox could not load this animation. Check ownership, permissions and rig type.", "Error")
+			return
+		end
+
+		feTrack = trackOrError
+		feTrack.Priority = Enum.AnimationPriority.Action
+		feTrack.Looped = true
+		local played, playError = pcall(function()
+			feTrack:Play(0.15, 1, 1)
+		end)
+		if not played then
+			stopFEAnimation()
+			notify("FE R6 Animation", tostring(playError), "Error")
+			return
+		end
+
+		notify("FE R6 Animation", "Playing. Replication depends on the game's Animator and animation permissions.", "Success")
+	end
+
+	keep(RunService.PreSimulation, applyLocalPose)
+	keep(LocalPlayer.CharacterAdded, function()
+		stopLocalPose()
+		stopFEAnimation()
+	end)
+	onCleanup(function()
+		stopLocalPose()
+		stopFEAnimation()
+	end)
+
+	tab:AddSection("Custom R6 joint pose")
+	tab:AddLabel("Adjust the six R6 Motor6D joints. Hold Pose reapplies the pose every frame; this editor is local-only.")
+	tab:AddLabel("RootJoint • Neck • Right/Left Shoulder • Right/Left Hip")
+
+	for _, jointName in ipairs(jointNames) do
+		tab:AddSection(jointName)
+		poseSliders[jointName] = {}
+		for _, axis in ipairs(axisNames) do
+			poseSliders[jointName][axis] = tab:AddSlider({
+				Name = jointName .. " " .. axis,
+				Min = -180,
+				Max = 180,
+				Increment = 5,
+				Default = 0,
+				Suffix = "°",
+				Callback = function(value)
+					angles[jointName][axis] = value
+					if poseActive then applyLocalPose() end
+				end,
+			})
+		end
+	end
+
+	tab:AddButton({
+		Name = "Hold custom pose (local)",
+		Callback = startLocalPose,
+	})
+	tab:AddButton({
+		Name = "Disable pose / restore animations",
+		Callback = function()
+			stopLocalPose()
+			notify("R6 Pose", "Pose disabled; original joint transforms and Animate state restored.", "Success")
+		end,
+	})
+	tab:AddButton({
+		Name = "Reset all pose angles",
+		Callback = function()
+			stopLocalPose()
+			for _, jointName in ipairs(jointNames) do
+				for _, axis in ipairs(axisNames) do
+					angles[jointName][axis] = 0
+					if poseSliders[jointName] and poseSliders[jointName][axis] then
+						poseSliders[jointName][axis]:Set(0, true)
+					end
+				end
+			end
+			notify("R6 Pose", "Angles reset. Press Hold custom pose to apply neutral offsets.", "Success")
+		end,
+	})
+
+	tab:AddSection("FE animation playback")
+	tab:AddLabel("For a pose everyone can see, publish an R6 animation and enter its asset ID. Arbitrary slider poses cannot be made FE by a client script.")
+	tab:AddTextBox({
+		Name = "Published R6 animation ID",
+		Callback = function(value)
+			feAnimationId = tostring(value or "")
+		end,
+	})
+	tab:AddButton({
+		Name = "Play FE R6 animation (loop)",
+		Callback = playFEAnimation,
+	})
+	tab:AddButton({
+		Name = "Stop FE animation",
+		Callback = function()
+			stopFEAnimation()
+			notify("FE R6 Animation", "Playback stopped.", "Success")
+		end,
+	})
+end)()
+
 refreshBoard()
 if restoreSession then Library:LoadConfig("session") else Library:LoadAutoload() end
 -- restore what was saved, then keep saving
@@ -2374,3 +2696,107 @@ if restoreSession then Library:LoadConfig("session") else Library:LoadAutoload()
 	onCleanup(save)
 end)()
 notify("NEXUS v3 loaded", "Press Q to hide the window.", "Success")
+
+--========================================================
+;(function()
+-- CUSTOM PLACE
+-- X = save the spot where you stand | Z = go there, press Z again to come back
+-- It never touches the camera, so spectating stays on.
+
+local SET_KEY = Enum.KeyCode.X
+local GO_KEY = Enum.KeyCode.Z
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local StarterGui = game:GetService("StarterGui")
+local HttpService = game:GetService("HttpService")
+local LocalPlayer = Players.LocalPlayer
+
+local ENV = (getgenv and getgenv()) or _G
+if ENV.NexusPlaceCleanup then pcall(ENV.NexusPlaceCleanup) end
+
+local FILE = "NEXUS_place_" .. game.PlaceId .. ".json"
+local connections = {}
+local spot, returnSpot, platform
+
+local function notify(text)
+	pcall(function() StarterGui:SetCore("SendNotification", { Title = "NEXUS Place", Text = text, Duration = 3 }) end)
+end
+
+local function getRoot()
+	local character = LocalPlayer.Character
+	return character and character:FindFirstChild("HumanoidRootPart")
+end
+
+-- load the spot saved last time in this game
+pcall(function() spot = CFrame.new(table.unpack(HttpService:JSONDecode(readfile(FILE)))) end)
+
+local function teleport(target)
+	local root = getRoot()
+	if not root then return end
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+	root.CFrame = target
+end
+
+-- a floor under your spot, so you do not fall if you saved it in the air
+local function makePlatform()
+	if platform then platform:Destroy() end
+	platform = Instance.new("Part")
+	platform.Name = "NEXUS_Platform"
+	platform.Size = Vector3.new(16, 1, 16)
+	platform.CFrame = CFrame.new(spot.Position - Vector3.new(0, 3.5, 0))
+	platform.Anchored = true
+	platform.Transparency = 0.6
+	platform.Material = Enum.Material.ForceField
+	platform.Color = Color3.fromRGB(150, 90, 255)
+	platform.Parent = workspace
+end
+
+local function setSpot()
+	local root = getRoot()
+	if not root then return end
+	spot = root.CFrame
+	pcall(function() writefile(FILE, HttpService:JSONEncode({ spot:GetComponents() })) end)
+	notify("Spot saved. Press Z to go there.")
+end
+
+local function toggle()
+	local root = getRoot()
+	if not root then return end
+	if returnSpot then
+		teleport(returnSpot)
+		returnSpot = nil
+		if platform then platform:Destroy() platform = nil end
+		notify("Back where you were")
+	elseif spot then
+		returnSpot = root.CFrame
+		makePlatform()
+		teleport(spot)
+		notify("At your spot. Press Z to return.")
+	else
+		notify("Press X first to save a spot")
+	end
+end
+
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, typing)
+	if typing then return end
+	if input.KeyCode == SET_KEY then setSpot()
+	elseif input.KeyCode == GO_KEY then toggle() end
+end))
+
+table.insert(connections, LocalPlayer.CharacterAdded:Connect(function()
+	returnSpot = nil
+	if platform then platform:Destroy() platform = nil end
+end))
+
+ENV.NexusPlaceCleanup = function()
+	if returnSpot then teleport(returnSpot) end
+	for _, c in ipairs(connections) do c:Disconnect() end
+	if platform then platform:Destroy() end
+end
+
+notify("Loaded. X saves a spot, Z goes there and back.")
+
+onCleanup(ENV.NexusPlaceCleanup)
+end)()
