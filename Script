@@ -48,6 +48,15 @@ nexusTheme.Glass, nexusTheme.GlassT = Color3.fromRGB(17, 15, 30), 0.28
 nexusTheme.Accent, nexusTheme.Accent2 = PURPLE, Color3.fromRGB(90, 40, 190)
 Library.Themes.Nexus = nexusTheme
 
+do
+local christmas = table.clone(Library.Themes.Dark)
+christmas.Glass, christmas.GlassT = Color3.fromRGB(16, 62, 42), 0.3
+christmas.Text, christmas.SubText = Color3.fromRGB(255, 250, 240), Color3.fromRGB(214, 232, 214)
+christmas.Accent, christmas.Accent2 = Color3.fromRGB(226, 46, 58), Color3.fromRGB(255, 200, 80)
+christmas.Off = Color3.fromRGB(70, 100, 82)
+Library.Themes.Christmas = christmas
+end
+
 --========================================================
 -- LIFECYCLE
 --========================================================
@@ -67,8 +76,14 @@ local function cleanup()
 	table.clear(connections)
 end
 
+-- your own script name, saved on your device
+do
+	local ok, saved = pcall(readfile, "NEXUS_name.txt")
+	ENV.NexusName = (ok and type(saved) == "string" and saved ~= "") and saved or "NEXUS"
+end
+
 local Window = Library:CreateWindow({
-	Title = "NEXUS", Subtitle = "Control panel", Theme = "Nexus",
+	Title = ENV.NexusName, Subtitle = "Control panel", Theme = "Christmas",
 	Size = UDim2.fromOffset(600, 460), ScreenBlur = true, BlurSize = 12,
 	ToggleKey = Enum.KeyCode.Q, OnClose = cleanup,
 })
@@ -1078,7 +1093,7 @@ ServerTab:AddButton({ Name = "Join another server", Confirm = true, Callback = f
 	TeleportService:Teleport(game.PlaceId, LocalPlayer)
 end })
 local started = os.clock()
-Window:Watermark("NEXUS")
+Window:Watermark(ENV.NexusName)
 task.spawn(function()
 	while alive do
 		local t = math.floor(os.clock() - started)
@@ -2337,7 +2352,7 @@ end)()
 	local baseChat = handleChat
 	handleChat = function(message, sender)
 		baseChat(message, sender)
-		if not (alive and enabled and sender and typeof(message) == "string") then return end
+		do return end
 		if sender ~= LocalPlayer and not (others and access[sender.UserId]) then return end
 		local text = trim(message)
 		if text:sub(1, 1) == "/" then return end
@@ -2361,12 +2376,7 @@ end)()
 		task.spawn(make_item, trim(text:sub(last + 1)))
 	end
 
-	PlayerTab:AddSection("Jarvis (beta)")
-	PlayerTab:AddToggle({ Name = "Jarvis", Flag = "__jarvis", Callback = function(v) enabled = v end })
-	PlayerTab:AddToggle({ Name = "Let players with access use Jarvis", Flag = "__jarvisOthers",
-		Callback = function(v) others = v end })
-	PlayerTab:AddLabel('Type: "Jarvis make me a crown on my head"')
-
+	
 	keep(LocalPlayer.CharacterAdded, function() lock, working = nil, false lockToggle:Set(false, true) end)
 	onCleanup(unlock)
 end)()
@@ -2640,6 +2650,1806 @@ Settings:AddButton({ Name = "Close NEXUS", Confirm = "Close NEXUS and undo its c
 	})
 end)()
 
+;(function()
+	local HttpService = game:GetService("HttpService")
+	local FILE = "NEXUS_jarvis_places_" .. game.PlaceId .. ".json"
+	local autoUnder, voice = true, false
+	local lock, walkTo, places = nil, nil, {}
+	local awaiting, seenAt, lastMake = {}, {}, {}
+	local working = false
+	pcall(function() places = HttpService:JSONDecode(readfile(FILE)) end)
+
+	-- PRIVATE MESSAGES (never falls back to public chat)
+	local function whisperChannel(p)
+		local folder = TextChatService:FindFirstChild("TextChannels")
+		if not folder then return nil, false end
+		local a, b = LocalPlayer.UserId, p.UserId
+		local name = "RBXWhisper:" .. math.min(a, b) .. "_" .. math.max(a, b)
+		local found = folder:FindFirstChild(name)
+		local general = folder:FindFirstChild("RBXGeneral")
+		if not found and general then
+			-- Roblox often accepts only the display name after /w, so try that first
+			local tries = { p.DisplayName, p.Name }
+			for _, other in ipairs(Players:GetPlayers()) do
+				if other ~= p and other.DisplayName == p.DisplayName then tries = { p.Name } break end
+			end
+			if tries[2] == tries[1] then tries[2] = nil end
+			for _, target in ipairs(tries) do
+				pcall(function() general:SendAsync("/w " .. target) end)
+				found = folder:WaitForChild(name, 2)
+				if found then break end
+			end
+		end
+		return found, true
+	end
+
+	local function tell(p, text)
+		if p == LocalPlayer then notify("Jarvis", text) return end
+		task.spawn(function()
+			local channel, modern = whisperChannel(p)
+			local ok = pcall(function()
+				if channel then
+					channel:SendAsync(text)
+				elseif not modern then
+					ReplicatedStorage.DefaultChatSystemChatEvents.SayMessageRequest:FireServer(text, "To " .. p.Name)
+				else
+					error("no private channel")
+				end
+			end)
+			if not ok then notify("Jarvis", "Could not message " .. p.Name .. " privately.", "Warning") end
+		end)
+		if voice then speak(text) end
+	end
+
+	-- NEXUS notices that name a player now go to that player privately
+	local publicChat = sendChat
+	sendChat = function(text)
+		local name = text:match("^NEXUS:.-@([%w_]+)")
+		local p = name and Players:FindFirstChild(name)
+		if p then tell(p, text) else publicChat(text) end
+	end
+
+	-- matches username or display name: exact first, then the start, then any part
+	local function findPlayer(text)
+		local function plain(v) return (v:lower():gsub("[%s_@%.']", "")) end
+		text = text:lower():gsub("^the player ", ""):gsub("^player ", ""):gsub(" please$", "")
+		if text == "him" or text == "her" or text == "them" or text == "selected"
+			or text == "selected player" or text == "that player" then
+			return selected and selected.Parent and selected or nil
+		end
+		local wanted = plain(text)
+		if wanted == "" then return end
+		local starts, contains
+		for _, p in ipairs(Players:GetPlayers()) do
+			local name, display = plain(p.Name), plain(p.DisplayName)
+			if name == wanted or display == wanted then return p end
+			if not starts and (name:find(wanted, 1, true) == 1 or (display ~= "" and display:find(wanted, 1, true) == 1)) then
+				starts = p
+			end
+			if not contains and #wanted >= 3 and (name:find(wanted, 1, true) or display:find(wanted, 1, true)) then
+				contains = p
+			end
+		end
+		return starts or contains
+	end
+
+	-- MOVEMENT
+	local function leaveModes()
+		walkTo = nil
+		if following then stopFollow(false) end
+	end
+	local function goTo(cframe)
+		leaveModes()
+		local root = getRoot()
+		if not root then return false end
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.CFrame = cframe
+		return true
+	end
+	local function goUnder(p)
+		leaveModes()
+		if not getRoot(p) then return false end
+		selected = p
+		followToggle:Set(true)
+		return true
+	end
+	local function comeOut(p)
+		local other = getRoot(p)
+		return other ~= nil and goTo(other.CFrame * CFrame.new(0, 0, 5))
+	end
+
+	local walkClock = 0
+	keep(RunService.Heartbeat, function(dt)
+		walkClock += dt
+		if not walkTo or walkClock < 0.1 then return end
+		walkClock = 0
+		local root, other, h = getRoot(), walkTo.Parent and getRoot(walkTo), getHumanoid()
+		if not (root and other and h) then return end
+		local goal = (other.CFrame * CFrame.new(0, 0, 6)).Position
+		if (goal - root.Position).Magnitude > 2 then h:MoveTo(goal) end
+		if other.Position.Y - root.Position.Y > 4 then h.Jump = true end
+	end)
+
+	-- TOOL: the grip is changed and the tool re-equipped, so other players see it
+	local spotWords = { { "in front of", "Torso", Vector3.new(0, 0, -3) }, { "left hand", "Left hand" },
+		{ "right hand", "Right hand" }, { "left foot", "Left foot" }, { "right foot", "Right foot" },
+		{ "head", "Head", Vector3.new(0, 1.5, 0) }, { "back", "Back", Vector3.new(0, 0, 1) },
+		{ "torso", "Torso" }, { "chest", "Torso" } }
+
+	local function findSpot(low)
+		for _, entry in ipairs(spotWords) do
+			if low:find(entry[1], 1, true) then return entry[2], entry[3] or Vector3.zero, entry[1] end
+		end
+	end
+	local function unlock()
+		local old = lock
+		lock = nil
+		if old and old.applied and old.tool.Parent then
+			local grip = originalGrips[old.tool]
+			if grip then task.spawn(regrip, old.tool, grip) end
+		end
+	end
+
+	-- waits for every piece of a new tool to arrive, then measures the whole thing
+	local function measure(tool)
+		local count, since, deadline = -1, os.clock(), os.clock() + 3
+		while os.clock() < deadline and (os.clock() - since < 0.4 or not tool:FindFirstChild("Handle")) do
+			local now = #tool:GetDescendants()
+			if now ~= count then count, since = now, os.clock() end
+			task.wait(0.1)
+		end
+		local handle = tool:FindFirstChild("Handle")
+		if not handle then return nil end
+		local low, high = Vector3.one * math.huge, -Vector3.one * math.huge
+		for _, item in ipairs(tool:GetDescendants()) do
+			if item:IsA("BasePart") then
+				local rel = handle.CFrame:ToObjectSpace(item.CFrame)
+				local half = item.Size / 2
+				local x, y, z = rel.RightVector * half.X, rel.UpVector * half.Y, rel.LookVector * half.Z
+				local reach = Vector3.new(math.abs(x.X) + math.abs(y.X) + math.abs(z.X),
+					math.abs(x.Y) + math.abs(y.Y) + math.abs(z.Y), math.abs(x.Z) + math.abs(y.Z) + math.abs(z.Z))
+				low, high = low:Min(rel.Position - reach), high:Max(rel.Position + reach)
+			end
+		end
+		return handle, (low + high) / 2, (high - low) / 2
+	end
+
+	-- size along each axis after the player's turn commands
+	local function turned(half, turn)
+		local x = turn:VectorToWorldSpace(Vector3.new(half.X, 0, 0))
+		local y = turn:VectorToWorldSpace(Vector3.new(0, half.Y, 0))
+		local z = turn:VectorToWorldSpace(Vector3.new(0, 0, half.Z))
+		return Vector3.new(math.abs(x.X) + math.abs(y.X) + math.abs(z.X),
+			math.abs(x.Y) + math.abs(y.Y) + math.abs(z.Y), math.abs(x.Z) + math.abs(y.Z) + math.abs(z.Z))
+	end
+
+	-- PLACEMENT: the hand weld is redrawn every frame, so the item stays exactly put
+	local held -- the weld being moved, so it can be put back
+
+	local function onGround(prompt)
+		local low = " " .. prompt:lower() .. " "
+		for _, word in ipairs({ "car", "truck", "bus", "bike", "motorcycle", "boat", "plane", "tank", "house", "tent",
+			"bed", "chair", "table", "sofa", "throne", "tree", "campfire" }) do
+			if low:find("%f[%a]" .. word .. "s?%f[%A]") then return true end
+		end
+		return false
+	end
+
+	local function floorUnder(position)
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		local ignore = {}
+		for _, player in ipairs(Players:GetPlayers()) do
+			if player.Character then table.insert(ignore, player.Character) end
+		end
+		params.FilterDescendantsInstances = ignore
+		local hit = workspace:Raycast(position + Vector3.new(0, 6, 0), Vector3.new(0, -500, 0), params)
+		return hit and hit.Position.Y or position.Y - 3
+	end
+
+	local function apply()
+		local state = lock
+		if not state then return false end
+		local character, h = LocalPlayer.Character, getHumanoid()
+		local tool = state.tool
+		if not (character and h and tool.Parent) then return false end
+		if tool.Parent ~= character then h:EquipTool(tool) task.wait(0.3) end
+		local handle, centre, half = measure(tool)
+		if not handle then return false end
+		if state.offset.Magnitude > 20 then state.offset = state.offset.Unit * 20 end
+		local front = state.spot == "Torso" and state.offset.Z <= -2.5
+		local size = turned(half, state.turn)
+
+		if front then
+			-- on the floor in front of the person who asked; your character does not move
+			local owner = state.owner
+			local root = getRoot(owner) or getRoot()
+			if not root then return false end
+			state.anchor = state.anchor or root.CFrame
+			local look = state.anchor.LookVector * Vector3.new(1, 0, 1)
+			look = look.Magnitude > 0.1 and look.Unit or Vector3.zAxis
+			local origin = state.anchor.Position
+			local facing = CFrame.lookAt(origin, origin + look)
+			local nudge = state.offset - Vector3.new(0, 0, -3)
+			local spotAt = (facing * CFrame.new(nudge.X, 0, nudge.Z - (size.Z + 4))).Position
+			local middle = Vector3.new(spotAt.X, floorUnder(spotAt) + size.Y + nudge.Y, spotAt.Z)
+			local goal = CFrame.new(middle) * facing.Rotation * state.turn * CFrame.new(-centre)
+			state.goal = function() return goal end
+		else
+			local part
+			for _, name in ipairs(spots[state.spot]) do part = part or character:FindFirstChild(name) end
+			if not part then return false end
+			local base = state.spot == "Head" and Vector3.new(0, 1.5, 0) or state.spot == "Back" and Vector3.new(0, 0, 1)
+				or Vector3.zero
+			local middle = state.spot == "Head" and Vector3.new(0, part.Size.Y / 2 + size.Y + 0.05, 0)
+				or state.spot == "Back" and Vector3.new(0, 0, part.Size.Z / 2 + size.Z + 0.05) or Vector3.zero
+			local wanted = CFrame.new(middle + state.offset - base) * state.turn * CFrame.new(-centre)
+			state.goal = function() return part.CFrame * wanted end
+		end
+
+		for _, item in ipairs(tool:GetDescendants()) do
+			if item:IsA("BasePart") then item.CanCollide, item.Massless = false, true end
+		end
+		state.applied = true
+		return true
+	end
+
+	keep(RunService.Heartbeat, function()
+		local character = LocalPlayer.Character
+		local state = lock
+		local active = state and state.goal and character and state.tool.Parent == character
+		local hand = character and (character:FindFirstChild("RightHand") or character:FindFirstChild("Right Arm"))
+		local weld = active and hand and hand:FindFirstChild("RightGrip")
+		if held and held.weld ~= weld then
+			if held.weld.Parent then held.weld.C1 = held.original end
+			held = nil
+		end
+		if not weld or editor or placing then return end
+		held = held or { weld = weld, original = weld.C1 }
+		weld.C1 = state.goal():ToObjectSpace(hand.CFrame * weld.C0)
+	end)
+
+	-- COPY: play whatever animation a player is playing, in time with them
+	local copying, copyPick, copyTrack, copyClock = nil, nil, nil, 0
+
+	local function theirTracks(player)
+		local h = getHumanoid(player)
+		local animator = h and h:FindFirstChildOfClass("Animator")
+		local list = {}
+		for _, track in ipairs(animator and animator:GetPlayingAnimationTracks() or {}) do
+			if track.Animation and track.Priority ~= Enum.AnimationPriority.Core then table.insert(list, track) end
+		end
+		table.sort(list, function(a, b) return a.Priority.Value > b.Priority.Value end)
+		return list
+	end
+
+	local function stopCopy()
+		copying, copyPick = nil, nil
+		if copyTrack then copyTrack:Stop(0.2) copyTrack = nil end
+	end
+
+	keep(RunService.Heartbeat, function(dt)
+		copyClock += dt
+		if not copying or copyClock < 0.15 then return end
+		copyClock = 0
+		if not copying.Parent then stopCopy() return end
+		local list = theirTracks(copying)
+		local source = list[math.min(copyPick or 1, #list)]
+		if not source then
+			if copyTrack then copyTrack:Stop(0.2) copyTrack = nil end
+			return
+		end
+		local id = source.Animation.AnimationId
+		if not (copyTrack and copyTrack.Animation.AnimationId == id and copyTrack.IsPlaying) then
+			if copyTrack then copyTrack:Stop(0.2) copyTrack = nil end
+			local animator = getAnimator()
+			if not animator then return end
+			local ok, track = pcall(function() return animator:LoadAnimation(source.Animation) end)
+			if not ok then return end
+			track.Priority, track.Looped = Enum.AnimationPriority.Action4, source.Looped
+			track:Play(0.2)
+			copyTrack = track
+		end
+		if math.abs(copyTrack.Speed - source.Speed) > 0.05 then copyTrack:AdjustSpeed(source.Speed) end
+		if copyTrack.Length > 0 and math.abs(copyTrack.TimePosition - source.TimePosition) > 0.3 then
+			copyTrack.TimePosition = source.TimePosition
+		end
+	end)
+	keep(LocalPlayer.CharacterAdded, function() held = nil stopCopy() end)
+	onCleanup(function()
+		stopCopy()
+		if held and held.weld.Parent then held.weld.C1 = held.original end
+	end)
+
+	-- returns true when the message was a copy command
+	local function copyCommand(p, low, findPlayer)
+		if low:find("^stop") then stopCopy() return low:find("^stop copy") ~= nil end
+		local rest = low:match("^copy%s+(.+)$") or low:match("^mirror%s+(.+)$")
+		if not rest then return false end
+		local name, extra = rest:match("^(%S+)%s*(.*)$")
+		local target = name == "me" and p or findPlayer(name)
+		if not target or target == LocalPlayer then tell(p, "I cannot find that player.") return true end
+		if extra == "list" then
+			local names = {}
+			for i, track in ipairs(theirTracks(target)) do table.insert(names, i .. " " .. track.Animation.Name) end
+			tell(p, #names > 0 and table.concat(names, ", ") or "No animations are playing.")
+			return true
+		end
+		stopCopy()
+		stopEmote()
+		copying, copyPick = target, tonumber(extra)
+		tell(p, "Copying " .. target.DisplayName .. ". Say stop copy to end it.")
+		return true
+	end
+
+	local function makeTool(p, request)
+		if working then tell(p, "One moment, I am still making the last one.") return end
+		local low = request:lower()
+		-- only a placing phrase counts, so "a headband" is not read as "on my head"
+		local cut
+		for _, lead in ipairs({ " and put ", " put it ", " on my ", " on your ", " on the ", " in front of ", " at my " }) do
+			local at = low:find(lead, 1, true)
+			if at and (not cut or at < cut) then cut = at end
+		end
+		local spotName, offset
+		if cut then
+			spotName, offset = findSpot(low:sub(cut))
+			if spotName then request = trim(request:sub(1, cut - 1)) end
+		end
+		local prompt, sizeText = request:match("^(.-)%s+%-%s+(.+)$")
+		local x, y, z = parseSize(sizeText or "")
+		if not (x and y and z) then x, y, z = gen.x, gen.y, gen.z end
+		prompt = trim(prompt or request):gsub("^an? ", "")
+		if prompt == "" then tell(p, "What should I make?") return end
+		working = true
+		local before = toolSet()
+		if generate(prompt, x, y, z) then
+			tell(p, "Right away. Making " .. prompt .. ".")
+			local found, deadline = nil, os.clock() + 25
+			while alive and not found and os.clock() < deadline do
+				task.wait(0.2)
+				for tool in pairs(toolSet()) do
+					if not before[tool] then found = tool break end
+				end
+			end
+			local h = getHumanoid()
+			if found and h then
+				unlock()
+				h:UnequipTools()
+				h:EquipTool(found)
+				if not spotName then
+					local handle, _, half = measure(found)
+					if handle and (math.max(half.X, half.Y, half.Z) > 3 or onGround(prompt)) then
+						spotName, offset = "Torso", Vector3.new(0, 0, -3)
+					end
+				end
+				if spotName then
+					lock = { tool = found, owner = p, spot = spotName, offset = offset, turn = CFrame.new() }
+					task.wait(0.3)
+					apply()
+				end
+				tell(p, "Done. Say move it left, turn it 45, put it on my head, or delete it.")
+			else
+				tell(p, "Sorry, it did not arrive. Please try again.")
+			end
+		else
+			tell(p, "This game would not take that request.")
+		end
+		working = false
+	end
+
+	local function currentLock(p)
+		if lock and lock.tool.Parent then return lock end
+		local character = LocalPlayer.Character
+		local tool = character and character:FindFirstChildOfClass("Tool")
+		if tool then
+			lock = { tool = tool, owner = p, spot = "Right hand", offset = Vector3.zero, turn = CFrame.new() }
+			return lock
+		end
+		tell(p, "I am not holding a tool.")
+	end
+
+	local function emote(p, name)
+		stopEmote()
+		local h, animator = getHumanoid(), getAnimator()
+		if not (h and animator) then return end
+		local ok, played = pcall(function() return h:PlayEmote(name) end)
+		if ok and played then tell(p, "Playing " .. name .. ".") return end
+		ok = pcall(function()
+			local params = CatalogSearchParams.new()
+			params.SearchKeyword = name
+			params.AssetTypes = { Enum.AvatarAssetType.EmoteAnimation }
+			local item = game:GetService("AvatarEditorService"):SearchCatalog(params):GetCurrentPage()[1]
+			local animation = game:GetObjects("rbxassetid://" .. item.Id)[1]
+			emoteId = animation.AnimationId
+			playEmote()
+		end)
+		tell(p, ok and ("Playing " .. name .. ".") or "I could not load that emote in this game.")
+	end
+
+	-- MOVES: pick which tracked animation each command plays
+	local moveIds, moveTrack = {}, nil
+	local loops = { ["dance 1"] = true, ["dance 2"] = true, ["dance 3"] = true, ["moonwalk"] = true }
+
+	local function stopMove()
+		if moveTrack then moveTrack:Stop(0.2) moveTrack = nil end
+	end
+
+	AccessTab:AddSection("Jarvis moves (pick from your tracked animations)")
+	AccessTab:AddLabel("Play an emote once in game, then choose it here. None keeps the built-in move.")
+	for _, move in ipairs({ "dance 1", "dance 2", "dance 3", "wave", "cheer", "laugh", "point", "backflip",
+		"frontflip", "side flip", "moonwalk", "tornado", "spin", "show off" }) do
+		slotDropdowns["jarvis " .. move] = AccessTab:AddDropdown({ Name = "Anim for " .. move, Flag = "__move " .. move,
+			Options = animationOptions, Default = "None",
+			Callback = function(v) moveIds[move] = tostring(v or ""):match("|.-(%d+)%s*$") end })
+	end
+
+	local function moveCommand(p, low)
+		if low:find("^stop") then stopMove() return false end
+		local name = low:gsub("^do ", ""):gsub("^play ", "")
+		name = name:gsub("^dance%s*(%d)$", "dance %1"):gsub("^dance$", "dance 1")
+		local id = moveIds[name]
+		if not id then return false end
+		stopMove()
+		stopEmote()
+		local animator = getAnimator()
+		if not animator then return true end
+		local animation = Instance.new("Animation")
+		animation.AnimationId = "rbxassetid://" .. id
+		local ok, track = pcall(function() return animator:LoadAnimation(animation) end)
+		if not ok then tell(p, "This game would not load that animation.") return true end
+		track.Priority, track.Looped = Enum.AnimationPriority.Action4, loops[name] == true
+		track:Play(0.2)
+		moveTrack = track
+		tell(p, "Playing " .. name .. ".")
+		return true
+	end
+	keep(LocalPlayer.CharacterAdded, function() moveTrack = nil end)
+	onCleanup(stopMove)
+
+	-- COMMANDS
+	local HELP = "Try: make me X on my head | move it up 2 | turn it 45 | delete it | follow me | hide | "
+		.. "show yourself | tp to me/name | save place X | go to X | go back | emote NAME | copy NAME | copy NAME list | stop copy | say X | jump | stop"
+	local lastSpot
+
+	local function run(p, cmd)
+		local low = cmd:lower()
+		if moveCommand(p, low) then return end
+		if copyCommand(p, low, findPlayer) then return end
+		if ENV.JarvisExtra and ENV.JarvisExtra(p, low, cmd, tell, findPlayer, run) then return end
+		local function after(...)
+			for _, pattern in ipairs({ ... }) do
+				local first, last = low:find(pattern)
+				if first then return trim(cmd:sub(last + 1)) end
+			end
+		end
+		local amount = tonumber(low:match("%-?[%d%.]+"))
+		local rest
+
+		if low == "help" or low:find("what can you do", 1, true) then tell(p, HELP) return end
+
+		rest = after("^save place ", "^remember this as ", "^save this as ")
+		if rest then
+			local root = getRoot(p)
+			if root and rest ~= "" then
+				places[rest:lower()] = { root.CFrame:GetComponents() }
+				pcall(function() writefile(FILE, HttpService:JSONEncode(places)) end)
+				tell(p, "Saved " .. rest .. ".")
+			end
+			return
+		end
+
+		rest = after("^make me ", "^make ", "^create ", "^spawn ", "^generate ")
+		if rest then
+			if p ~= LocalPlayer and os.clock() - (lastMake[p.UserId] or -math.huge) < 10 then
+				tell(p, "Give me a few seconds first.")
+				return
+			end
+			lastMake[p.UserId] = os.clock()
+			makeTool(p, rest)
+			return
+		end
+
+		if low:find("^delete") or low:find("^remove it") or low:find("^remove the tool") then
+			local character = LocalPlayer.Character
+			local tool = (lock and lock.tool) or (character and character:FindFirstChildOfClass("Tool"))
+			unlock()
+			local h = getHumanoid()
+			if h then h:UnequipTools() end
+			task.wait(0.3)
+			if tool then tool:Destroy() end
+			tell(p, "Done.")
+			return
+		end
+
+		if low:find("^put it") or low:find("^put the") or low:find("^move it to my") then
+			local spotName, offset = findSpot(low)
+			local state = spotName and currentLock(p)
+			if state then
+				state.owner, state.spot, state.offset = p, spotName, offset
+				tell(p, apply() and "Done." or "I could not move the tool.")
+			end
+			return
+		end
+
+		if low:find("^move") then
+			local steps = { left = Vector3.new(-1, 0, 0), right = Vector3.new(1, 0, 0), up = Vector3.new(0, 1, 0),
+				down = Vector3.new(0, -1, 0), forward = Vector3.new(0, 0, -1), back = Vector3.new(0, 0, 1) }
+			for word, direction in pairs(steps) do
+				if low:find("%f[%a]" .. word) then
+					local state = currentLock(p)
+					if state then
+						state.offset += direction * (amount or 1)
+						tell(p, apply() and "Done." or "I could not move the tool.")
+					end
+					return
+				end
+			end
+		end
+
+		local axis = (low:find("^tilt") and Vector3.new(1, 0, 0)) or (low:find("^roll") and Vector3.new(0, 0, 1))
+			or ((low:find("^turn") or low:find("^rotate") or low:find("^spin")) and Vector3.new(0, 1, 0))
+		if axis then
+			local state = currentLock(p)
+			if state then
+				state.turn *= CFrame.fromAxisAngle(axis, math.rad(amount or 45))
+				tell(p, apply() and "Done." or "I could not turn the tool.")
+			end
+			return
+		end
+
+		if low:find("^stop emote") or low:find("^stop danc") then stopEmote() tell(p, "Done.") return end
+		if low:find("^stop") then leaveModes() stopEmote() tell(p, "Stopped.") return end
+
+		rest = after("^follow ")
+		if rest then
+			local target = rest:lower() == "me" and p or findPlayer(rest)
+			if target then
+				leaveModes()
+				walkTo = target
+				tell(p, "Following " .. target.DisplayName .. ".")
+			else
+				tell(p, "I cannot find that player.")
+			end
+			return
+		end
+
+		if low:find("%f[%a]under%f[%A]") and not low:find("^tp ") and not low:find("^teleport ")
+			and not low:find("^go to ") or low:find("^hide") then
+			tell(p, goUnder(p) and "Going under you. Say show yourself to bring me up." or "I cannot reach you.")
+			return
+		end
+
+		if low:find("show yourself") or low:find("come up") or low:find("come here") or low:find("where are you") then
+			lastSpot = getRoot() and getRoot().CFrame
+			tell(p, comeOut(p) and "Here I am." or "I cannot reach you.")
+			return
+		end
+
+		if low:find("^go back") then
+			tell(p, lastSpot and goTo(lastSpot) and "Back." or "I have nowhere to go back to.")
+			return
+		end
+
+		rest = after("^take me to ", "^take me ", "^teleport to ", "^teleport ", "^tp to ", "^tp ", "^go to ")
+		if rest then
+			local here = getRoot() and getRoot().CFrame
+			local saved = places[rest:lower()]
+			local target = rest:lower() == "me" and p or findPlayer(rest)
+			local done = false
+			if saved then done = goTo(CFrame.new(table.unpack(saved)))
+			elseif target then done = comeOut(target) end
+			if done then lastSpot = here end
+			tell(p, done and ("I am at " .. rest .. ".") or "I do not know that place or player.")
+			return
+		end
+
+		rest = after("^play emote ", "^emote ", "^dance ", "^play ")
+		if rest and rest ~= "" then emote(p, rest) return end
+
+		rest = after("^say ")
+		if rest then speak(rest) return end
+
+		local h = getHumanoid()
+		if low:find("^jump") and h then h.Jump = true tell(p, "Done.") return end
+		if low:find("^sit") and h then h.Sit = true tell(p, "Done.") return end
+		if low:find("^speed") and h and amount then h.WalkSpeed = math.clamp(amount, 0, 100) tell(p, "Done.") return end
+
+		tell(p, ENV.JarvisSuggest and ENV.JarvisSuggest(low) or "Sorry, I did not understand. Say Jarvis help.")
+	end
+
+	local baseChat = handleChat
+	handleChat = function(message, sender)
+		baseChat(message, sender)
+		if not (alive and sender and typeof(message) == "string") then return end
+		if sender ~= LocalPlayer and not access[sender.UserId] then return end
+		local text = trim(message)
+		if text == "" or text:sub(1, 1) == "/" then return end
+		local key, now = sender.UserId .. "|" .. text, os.clock()
+		if seenAt[key] and now - seenAt[key] < 1.5 then return end
+		seenAt[key] = now
+
+		local low = text:lower()
+		local first, last = low:find("%f[%a]jarvis%f[%A]")
+		local cmd
+		if first then
+			cmd = trim(text:sub(last + 1)):gsub("^[%p%s]+", "")
+		elseif awaiting[sender.UserId] and now < awaiting[sender.UserId] then
+			cmd = text
+		else
+			return
+		end
+		cmd = trim(cmd:gsub("[%.!%?]+$", ""))
+		-- "can you please jump now" means "jump"
+		local stripped = true
+		while stripped do
+			stripped = false
+			for _, lead in ipairs({ "hey ", "please ", "pls ", "plz ", "can you ", "could you ", "will you ", "now ", "go and " }) do
+				if cmd:lower():sub(1, #lead) == lead then
+					cmd, stripped = trim(cmd:sub(#lead + 1)), true
+				end
+			end
+		end
+		cmd = trim((cmd:gsub(" please$", "")))
+		if cmd == "" then
+			awaiting[sender.UserId] = now + 30
+			tell(sender, "Yes, " .. sender.DisplayName .. "? What can I do for you?")
+			return
+		end
+		awaiting[sender.UserId] = nil
+		task.spawn(function()
+			local ok, err = pcall(run, sender, cmd)
+			if not ok then
+				warn("[Jarvis] " .. cmd .. ": " .. tostring(err))
+				notify("Jarvis error", cmd .. ": " .. tostring(err), "Error")
+			end
+		end)
+	end
+
+	-- giving access: private intro, then go under them
+	local baseAccess = setAccess
+	setAccess = function(p, allowed)
+		local had = p and access[p.UserId] == true
+		baseAccess(p, allowed)
+		if not p or had == allowed then return end
+		if allowed then
+			if autoUnder then goUnder(p) end
+			tell(p, "Hello " .. p.DisplayName .. ", I am Jarvis. " .. (autoUnder and "I am under you now. " or "")
+				.. "Say Jarvis help to see what I can do, or Jarvis stop.")
+		else
+			if walkTo == p then walkTo = nil end
+			if following and followTarget == p then stopFollow(true) end
+			if lock and lock.owner == p then unlock() end
+		end
+	end
+
+	AccessTab:AddSection("Jarvis")
+	AccessTab:AddToggle({ Name = "Go under players when I give access", Default = true,
+		Callback = function(v) autoUnder = v end })
+	AccessTab:AddToggle({ Name = "Jarvis also speaks replies (public TTS)", Callback = function(v) voice = v end })
+
+	keep(Players.PlayerRemoving, function(p)
+		if walkTo == p then walkTo = nil end
+		if lock and lock.owner == p then unlock() end
+	end)
+	keep(LocalPlayer.CharacterAdded, function() lock, walkTo, working = nil, nil, false end)
+	onCleanup(function() walkTo = nil unlock() end)
+end)()
+
+;(function()
+	local BUNDLE = 5792705426933 -- GTA V Male Animation Pack
+	local enabled, look, faceCamera, mobileSprint = false, false, false, false
+	local walkSpeed, sprintSpeed = 9, 26
+	local pack, originals, joints = nil, {}, {}
+	local oldSpeed, button
+
+	local function loadPack()
+		if pack then return pack end
+		local found, count = {}, 0
+		local details = game:GetService("AssetService"):GetBundleDetailsAsync(BUNDLE)
+		for _, item in ipairs(details.Items) do
+			if item.Type == "Asset" then
+				local ok, objects = pcall(function() return game:GetObjects("rbxassetid://" .. item.Id) end)
+				for _, object in ipairs(ok and objects or {}) do
+					for _, animation in ipairs(object:GetDescendants()) do
+						if animation:IsA("Animation") then
+							local slot = animation.Parent.Name:lower()
+							found[slot] = found[slot] or { first = animation.AnimationId }
+							found[slot][animation.Name] = animation.AnimationId
+							count += 1
+						end
+					end
+				end
+			end
+		end
+		assert(count > 0, "no animations found")
+		pack = found
+		return pack
+	end
+
+	local function reload(animate)
+		animate.Disabled = true
+		local h = getHumanoid()
+		local animator = h and h:FindFirstChildOfClass("Animator")
+		for _, track in ipairs(animator and animator:GetPlayingAnimationTracks() or {}) do track:Stop(0.2) end
+		task.wait()
+		animate.Disabled = false
+		if h then h:ChangeState(Enum.HumanoidStateType.Landed) end
+	end
+
+	-- the game's own Animate script plays the new ids, so others see them
+	local function applyPack()
+		local h = getHumanoid()
+		local animate = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("Animate")
+		if not (h and animate) then notify("GTA movement", "No Animate script in this game.", "Warning") return end
+		if h.RigType ~= Enum.HumanoidRigType.R15 then
+			notify("GTA movement", "The animation pack needs an R15 avatar. Sprint still works.", "Warning")
+			return
+		end
+		local ok, result = pcall(loadPack)
+		if not ok then notify("GTA movement", "Could not load the pack: " .. tostring(result), "Error") return end
+		if not enabled then return end
+		for _, folder in ipairs(animate:GetChildren()) do
+			local slot = result[folder.Name:lower()]
+			for _, animation in ipairs(slot and folder:GetChildren() or {}) do
+				if animation:IsA("Animation") then
+					originals[animation] = originals[animation] or animation.AnimationId
+					animation.AnimationId = slot[animation.Name] or slot.first
+				end
+			end
+		end
+		reload(animate)
+	end
+
+	local function restoreJoints()
+		for motor, c0 in pairs(joints) do
+			if motor.Parent then motor.C0 = c0 end
+		end
+		table.clear(joints)
+	end
+
+	local function restore()
+		for animation, id in pairs(originals) do animation.AnimationId = id end
+		table.clear(originals)
+		local animate = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("Animate")
+		if animate then reload(animate) end
+		restoreJoints()
+		local h = getHumanoid()
+		if h then
+			if oldSpeed then h.WalkSpeed = oldSpeed end
+			h.AutoRotate = true
+		end
+		oldSpeed, mobileSprint = nil, false
+	end
+
+	-- walk with WASD or the thumbstick; hold Shift, or tap SPRINT on mobile
+	keep(RunService.Heartbeat, function(dt)
+		if not enabled then return end
+		local h, root = getHumanoid(), getRoot()
+		if not (h and root) or h.Health <= 0 then return end
+		oldSpeed = oldSpeed or h.WalkSpeed
+		local sprint = mobileSprint or (not UserInputService:GetFocusedTextBox()
+			and (UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)))
+		local goal = sprint and sprintSpeed or walkSpeed
+		h.WalkSpeed += (goal - h.WalkSpeed) * (1 - math.exp(-8 * dt))
+		if button then button.BackgroundTransparency = mobileSprint and 0.1 or 0.5 end
+
+		if faceCamera and not ENV.NexusStrafe and flight.mode == "Off" and not following and not h.Sit then
+			h.AutoRotate = false
+			local direction = workspace.CurrentCamera.CFrame.LookVector * Vector3.new(1, 0, 1)
+			if direction.Magnitude > 0.1 then
+				local aim = CFrame.lookAt(root.Position, root.Position + direction.Unit)
+				root.CFrame = root.CFrame:Lerp(aim, 1 - math.exp(-10 * dt))
+			end
+		end
+	end)
+
+	-- head and upper body follow the mouse or camera (your screen only)
+	local yaw, pitch = 0, 0
+	keep(RunService.RenderStepped, function(dt)
+		if not (enabled and look) then return end
+		local character, root = LocalPlayer.Character, getRoot()
+		local head = character and character:FindFirstChild("Head")
+		if not (root and head) then return end
+		local camera = workspace.CurrentCamera
+		local direction = camera.CFrame.LookVector
+		if UserInputService.MouseEnabled then
+			local mouse = UserInputService:GetMouseLocation()
+			local ray = camera:ViewportPointToRay(mouse.X, mouse.Y)
+			direction = (ray.Origin + ray.Direction * 60 - head.Position).Unit
+		end
+		local localDirection = root.CFrame:VectorToObjectSpace(direction)
+		local goalYaw = math.clamp(math.atan2(-localDirection.X, -localDirection.Z), -1.2, 1.2)
+		local goalPitch = math.clamp(math.asin(math.clamp(localDirection.Y, -1, 1)), -0.6, 0.6)
+		local blend = 1 - math.exp(-10 * dt)
+		yaw += (goalYaw - yaw) * blend
+		pitch += (goalPitch - pitch) * blend
+		local torso = character:FindFirstChild("UpperTorso")
+		for motor, share in pairs({
+			[head:FindFirstChild("Neck") or false] = 0.65,
+			[torso and torso:FindFirstChild("Waist") or false] = 0.35,
+		}) do
+			if motor then
+				joints[motor] = joints[motor] or motor.C0
+				motor.C0 = joints[motor] * CFrame.Angles(pitch * share, yaw * share, 0)
+			end
+		end
+	end)
+
+	local gui = make("ScreenGui", PlayerGui, { Name = "NEXUS_Sprint", ResetOnSpawn = false, Enabled = false, DisplayOrder = 36 })
+	if UserInputService.TouchEnabled then
+		button = make("TextButton", gui, { AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -110, 1, -110),
+			Size = UDim2.fromOffset(70, 70), Text = "SPRINT", Font = Enum.Font.GothamBold, TextSize = 12,
+			TextColor3 = Color3.new(1, 1, 1), BackgroundColor3 = PURPLE, BackgroundTransparency = 0.5 })
+		make("UICorner", button, { CornerRadius = UDim.new(1, 0) })
+		keep(button.Activated, function() mobileSprint = not mobileSprint end)
+	end
+
+	PlayerTab:AddSection("GTA movement")
+	PlayerTab:AddToggle({ Name = "GTA V movement and animations", Flag = "__gta", Callback = function(v)
+		if v == enabled then return end
+		enabled = v
+		gui.Enabled = v
+		if v then task.spawn(applyPack) else task.spawn(restore) end
+	end })
+	PlayerTab:AddSlider({ Name = "GTA walk speed", Min = 4, Max = 20, Default = walkSpeed,
+		Callback = function(v) walkSpeed = v end })
+	PlayerTab:AddSlider({ Name = "Sprint speed", Min = 18, Max = 40, Default = sprintSpeed,
+		Callback = function(v) sprintSpeed = v end })
+	PlayerTab:AddToggle({ Name = "Body turns with camera (others see it)", Callback = function(v)
+		faceCamera = v
+		local h = getHumanoid()
+		if not v and h then h.AutoRotate = true end
+	end })
+	PlayerTab:AddToggle({ Name = "Head follows mouse (only you see it)", Callback = function(v)
+		look = v
+		if not v then restoreJoints() end
+	end })
+
+	-- OVER-THE-SHOULDER CAMERA with smooth shift lock (Left Ctrl, or LOCK on mobile)
+	local camMode, locked, side = false, false, 1.75
+	local fovBefore, mouseLockBefore, lockButton
+
+	local function setLock(v)
+		v = v and camMode
+		if v == locked then return end
+		locked = v
+		if not v then
+			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+			UserInputService.MouseIconEnabled = true
+			local h = getHumanoid()
+			if h then h.AutoRotate = true end
+		end
+	end
+
+	local camGui = make("ScreenGui", PlayerGui, { Name = "NEXUS_Camera", ResetOnSpawn = false, Enabled = false, DisplayOrder = 37 })
+	local dot = make("Frame", camGui, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(5, 5), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, Visible = false })
+	make("UICorner", dot, { CornerRadius = UDim.new(1, 0) })
+	if UserInputService.TouchEnabled then
+		lockButton = make("TextButton", camGui, { AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -110, 1, -190),
+			Size = UDim2.fromOffset(60, 60), Text = "LOCK", Font = Enum.Font.GothamBold, TextSize = 12,
+			TextColor3 = Color3.new(1, 1, 1), BackgroundColor3 = PURPLE, BackgroundTransparency = 0.5 })
+		make("UICorner", lockButton, { CornerRadius = UDim.new(1, 0) })
+		keep(lockButton.Activated, function() setLock(not locked) end)
+	end
+
+	keep(UserInputService.InputBegan, function(input, typing)
+		if not typing and input.KeyCode == Enum.KeyCode.LeftControl then setLock(not locked) end
+	end)
+
+	RunService:BindToRenderStep("NexusShoulderCam", Enum.RenderPriority.Camera.Value + 1, function(dt)
+		if not camMode or editor then return end
+		local h, root, camera = getHumanoid(), getRoot(), workspace.CurrentCamera
+		if not (h and root) then return end
+		local blend = 1 - math.exp(-10 * dt)
+		local offset = locked and Vector3.new(side, 0.5, 0) or Vector3.zero
+		h.CameraOffset = h.CameraOffset:Lerp(offset, blend)
+
+		local sprinting = h.MoveDirection.Magnitude > 0.1 and h.WalkSpeed > walkSpeed + 3
+		camera.FieldOfView += ((fovBefore + (sprinting and 10 or 0)) - camera.FieldOfView) * blend
+
+		dot.Visible = locked
+		if lockButton then lockButton.BackgroundTransparency = locked and 0.1 or 0.5 end
+		if not locked then return end
+		if UserInputService.MouseEnabled then
+			UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+			UserInputService.MouseIconEnabled = false
+		end
+		if not ENV.NexusStrafe and flight.mode == "Off" and not following and not h.Sit and h.Health > 0 then
+			h.AutoRotate = false
+			local direction = camera.CFrame.LookVector * Vector3.new(1, 0, 1)
+			if direction.Magnitude > 0.1 then
+				local aim = CFrame.lookAt(root.Position, root.Position + direction.Unit)
+				root.CFrame = root.CFrame:Lerp(aim, 1 - math.exp(-14 * dt))
+			end
+		end
+	end)
+
+	local function setCamera(v)
+		if v == camMode then return end
+		if v then
+			fovBefore = workspace.CurrentCamera.FieldOfView
+			mouseLockBefore = LocalPlayer.DevEnableMouseLock
+			pcall(function() LocalPlayer.DevEnableMouseLock = false end) -- stops Shift also locking
+			camMode, camGui.Enabled = true, true
+		else
+			setLock(false)
+			camMode, camGui.Enabled = false, false
+			local h = getHumanoid()
+			if h then h.CameraOffset = Vector3.zero end
+			workspace.CurrentCamera.FieldOfView = fovBefore
+			pcall(function() LocalPlayer.DevEnableMouseLock = mouseLockBefore end)
+		end
+	end
+
+	PlayerTab:AddSection("Shoulder camera")
+	PlayerTab:AddToggle({ Name = "Smooth shoulder camera", Flag = "__shoulder", Callback = setCamera })
+	PlayerTab:AddSlider({ Name = "Shoulder side (negative flips it)", Min = -4, Max = 4, Increment = 0.25,
+		Default = side, Callback = function(v) side = v end })
+	onCleanup(function()
+		RunService:UnbindFromRenderStep("NexusShoulderCam")
+		setCamera(false)
+		camGui:Destroy()
+	end)
+
+	keep(LocalPlayer.CharacterAdded, function(character)
+		table.clear(originals)
+		table.clear(joints)
+		oldSpeed, mobileSprint = nil, false
+		if enabled and character:WaitForChild("Animate", 10) then
+			task.wait(0.5)
+			applyPack()
+		end
+	end)
+	onCleanup(function()
+		if enabled then enabled = false task.spawn(restore) end
+		gui:Destroy()
+	end)
+end)()
+
+--========================================================
+-- DIRECTIONAL MOVEMENT: backwards on S, angled legs on A / D
+--========================================================
+;(function()
+	local enabled, maxAngle = false, 60
+	local ids = { left = "", right = "" }
+	local sideTrack, sideName, reversed = nil, nil, false
+
+	local function stopSide()
+		if sideTrack then sideTrack:Stop(0.2) end
+		sideTrack, sideName = nil, nil
+	end
+	local function playSide(name)
+		if sideName == name then return end
+		stopSide()
+		local id, animator = ids[name]:match("%d+"), getAnimator()
+		if not (id and animator) then return end
+		local animation = Instance.new("Animation")
+		animation.AnimationId = "rbxassetid://" .. id
+		local ok, track = pcall(function() return animator:LoadAnimation(animation) end)
+		if not ok then return end
+		track.Priority, track.Looped = Enum.AnimationPriority.Movement, true
+		track:Play(0.2, 10)
+		sideTrack, sideName = track, name
+	end
+
+	local function movementIds()
+		local found = {}
+		local animate = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("Animate")
+		for _, slot in ipairs({ "walk", "run" }) do
+			local folder = animate and animate:FindFirstChild(slot)
+			for _, child in ipairs(folder and folder:GetChildren() or {}) do
+				if child:IsA("Animation") then found[child.AnimationId] = true end
+			end
+		end
+		return found
+	end
+
+	-- a negative speed plays the walk or run backwards, and others see it
+	local function setDirection(backwards)
+		if not (backwards or reversed) then return end
+		reversed = backwards
+		local h = getHumanoid()
+		local animator = h and h:FindFirstChildOfClass("Animator")
+		if not animator then return end
+		local wanted = movementIds()
+		for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+			if track.Animation and wanted[track.Animation.AnimationId] then
+				local speed = math.abs(track.Speed) * (backwards and -1 or 1)
+				if track.Speed ~= speed then track:AdjustSpeed(speed) end
+			end
+		end
+	end
+
+	local function release()
+		if ENV.NexusStrafe then
+			ENV.NexusStrafe = false
+			local h = getHumanoid()
+			if h then h.AutoRotate = true end
+		end
+		stopSide()
+		setDirection(false)
+	end
+
+	keep(RunService.Heartbeat, function(dt)
+		if not enabled then return end
+		local h, root = getHumanoid(), getRoot()
+		if not (h and root) or h.Health <= 0 or h.Sit or following or editor or flight.mode ~= "Off"
+			or h.MoveDirection.Magnitude < 0.1 then
+			release()
+			return
+		end
+		local camera = workspace.CurrentCamera.CFrame
+		local right = camera.RightVector * Vector3.new(1, 0, 1)
+		if right.Magnitude < 0.1 then return end
+		right = right.Unit
+		local forward = Vector3.yAxis:Cross(right)
+		-- 0 is forward, positive is to the right
+		local angle = math.deg(math.atan2(h.MoveDirection:Dot(right), h.MoveDirection:Dot(forward)))
+		local backwards = math.abs(angle) > 100
+		local facing = angle
+		if backwards then facing = angle - 180 * math.sign(angle) end
+		local side = math.abs(angle) > 60 and math.abs(angle) <= 100 and (angle > 0 and "right" or "left")
+		if side and ids[side] ~= "" then
+			facing = 0
+			playSide(side)
+		else
+			stopSide()
+			facing = math.clamp(facing, -maxAngle, maxAngle)
+		end
+		ENV.NexusStrafe = true
+		h.AutoRotate = false
+		local goal = CFrame.lookAt(root.Position, root.Position + CFrame.Angles(0, math.rad(-facing), 0) * forward)
+		root.CFrame = root.CFrame:Lerp(goal, 1 - math.exp(-12 * dt))
+		setDirection(backwards)
+	end)
+
+	PlayerTab:AddSection("Directional movement")
+	PlayerTab:AddToggle({ Name = "Backwards and strafe movement", Callback = function(v)
+		enabled = v
+		if not v then release() end
+	end })
+	PlayerTab:AddSlider({ Name = "Strafe leg angle", Min = 0, Max = 90, Increment = 5, Default = maxAngle,
+		Callback = function(v) maxAngle = v end })
+	PlayerTab:AddTextBox({ Name = "Left strafe animation ID (optional)",
+		Callback = function(v) ids.left = tostring(v) stopSide() end })
+	PlayerTab:AddTextBox({ Name = "Right strafe animation ID (optional)",
+		Callback = function(v) ids.right = tostring(v) stopSide() end })
+	keep(LocalPlayer.CharacterAdded, function() sideTrack, sideName, reversed = nil, nil, false end)
+	onCleanup(release)
+end)()
+
+--========================================================
+-- EMOTE WHEEL: press . (or tap EMOTES)
+--========================================================
+;(function()
+	local HttpService = game:GetService("HttpService")
+	local FILE = "NEXUS_emotes.json"
+	local data = { pins = {}, binds = {}, speed = 1, stopOnMove = true }
+	pcall(function()
+		for key, value in pairs(HttpService:JSONDecode(readfile(FILE))) do data[key] = value end
+	end)
+	local function save() pcall(function() writefile(FILE, HttpService:JSONEncode(data)) end) end
+
+	local track, playing, waiting, pages, token = nil, nil, nil, nil, 0
+	local cache = {}
+
+	local function stop()
+		token += 1
+		if track then track:Stop(0.25) end
+		track, playing = nil, nil
+	end
+
+	local function play(item)
+		if playing == item.id then stop() return end
+		stop()
+		stopEmote()
+		local mine = token
+		task.spawn(function()
+			local ok = pcall(function()
+				cache[item.id] = cache[item.id] or game:GetObjects("rbxassetid://" .. item.id)[1].AnimationId
+				if mine ~= token then return end
+				local animation = Instance.new("Animation")
+				animation.AnimationId = cache[item.id]
+				track = getAnimator():LoadAnimation(animation)
+				track.Priority, track.Looped = Enum.AnimationPriority.Action4, true
+				track:Play(0.25)
+				track:AdjustSpeed(data.speed)
+				playing = item.id
+			end)
+			if not ok then notify("Emotes", "This game would not load " .. item.name, "Error") end
+		end)
+	end
+
+	local WHITE = Color3.new(1, 1, 1)
+	local function glass(class, parent, props, radius)
+		props.BackgroundColor3 = props.BackgroundColor3 or WHITE
+		props.BackgroundTransparency = props.BackgroundTransparency or 0.86
+		props.BorderSizePixel = 0
+		local inst = make(class, parent, props)
+		make("UICorner", inst, { CornerRadius = UDim.new(0, radius or 12) })
+		make("UIStroke", inst, { Color = WHITE, Transparency = 0.7, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
+		return inst
+	end
+	local function text(class, parent, props, radius)
+		props.Font, props.TextColor3 = Enum.Font.GothamBold, WHITE
+		props.TextSize = props.TextSize or 11
+		props.TextWrapped = true
+		return glass(class, parent, props, radius)
+	end
+
+	local gui = make("ScreenGui", PlayerGui, { Name = "NEXUS_Emotes", ResetOnSpawn = false, DisplayOrder = 45 })
+	local panel = glass("Frame", gui, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(660, 400), Visible = false, Active = true,
+		BackgroundColor3 = Color3.fromRGB(28, 24, 46), BackgroundTransparency = 0.22 }, 24)
+	local view = workspace.CurrentCamera.ViewportSize
+	make("UIScale", panel, { Scale = math.min(1, view.X / 690, view.Y / 430) })
+	make("UIGradient", panel, { Rotation = 60, Color = ColorSequence.new(WHITE, Color3.fromRGB(150, 130, 210)) })
+
+	local wheel = make("Frame", panel, { Position = UDim2.fromOffset(12, 12), Size = UDim2.fromOffset(300, 300),
+		BackgroundTransparency = 1 })
+
+	local function refreshWheel()
+		wheel:ClearAllChildren()
+		for i = 1, 8 do
+			local item = data.pins[i]
+			local angle = math.rad((i - 1) * 45 - 90)
+			local slot = text("TextButton", wheel, {
+				AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(72, 72), Text = item and "" or "+",
+				Position = UDim2.fromOffset(150 + math.cos(angle) * 112, 150 + math.sin(angle) * 112) }, 36)
+			if item then
+				make("ImageLabel", slot, { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
+					Image = "rbxthumb://type=Asset&id=" .. item.id .. "&w=150&h=150" })
+				local remove = text("TextButton", slot, { Size = UDim2.fromOffset(20, 20), Position = UDim2.new(1, -18, 0, -2),
+					Text = "x" }, 10)
+				remove.MouseButton1Click:Connect(function()
+					table.remove(data.pins, i)
+					save()
+					refreshWheel()
+				end)
+				slot.MouseButton1Click:Connect(function() play(item) end)
+			end
+		end
+		local center = text("TextButton", wheel, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(150, 150),
+			Size = UDim2.fromOffset(86, 86), Text = "STOP", TextSize = 14 }, 43)
+		center.MouseButton1Click:Connect(stop)
+	end
+
+	local speedBox = text("TextBox", panel, { Position = UDim2.fromOffset(20, 320), Size = UDim2.fromOffset(136, 32),
+		ClearTextOnFocus = false, Text = "Speed " .. data.speed })
+	speedBox.Focused:Connect(function() speedBox.Text = tostring(data.speed) end)
+	speedBox.FocusLost:Connect(function()
+		local n = tonumber(speedBox.Text)
+		if n and n == n and math.abs(n) ~= math.huge then
+			data.speed = n
+			if track then track:AdjustSpeed(n) end
+			save()
+		end
+		speedBox.Text = "Speed " .. data.speed
+	end)
+	local moveButton = text("TextButton", panel, { Position = UDim2.fromOffset(166, 320), Size = UDim2.fromOffset(136, 32),
+		Text = "" })
+	local function showMove() moveButton.Text = "Stop on move: " .. (data.stopOnMove and "ON" or "OFF") end
+	moveButton.MouseButton1Click:Connect(function()
+		data.stopOnMove = not data.stopOnMove
+		showMove()
+		save()
+	end)
+	local hint = make("TextLabel", panel, { Position = UDim2.fromOffset(20, 358), Size = UDim2.fromOffset(282, 32),
+		BackgroundTransparency = 1, Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = WHITE, TextWrapped = true,
+		Text = "Press . to open or close" })
+
+	local search = text("TextBox", panel, { Position = UDim2.fromOffset(322, 14), Size = UDim2.fromOffset(324, 34),
+		ClearTextOnFocus = false, Text = "", PlaceholderText = "Search marketplace emotes, then press Enter" })
+	local list = make("ScrollingFrame", panel, { Position = UDim2.fromOffset(322, 56), Size = UDim2.fromOffset(328, 292),
+		BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y })
+	make("UIGridLayout", list, { CellSize = UDim2.fromOffset(100, 134), CellPadding = UDim2.fromOffset(7, 7),
+		SortOrder = Enum.SortOrder.LayoutOrder })
+	local more = text("TextButton", panel, { Position = UDim2.fromOffset(322, 356), Size = UDim2.fromOffset(324, 32),
+		Text = "Load more" })
+	local count = 0
+
+	local function addCard(item)
+		count += 1
+		local card = glass("Frame", list, { LayoutOrder = count, BackgroundTransparency = 0.9 })
+		local image = make("ImageButton", card, { Position = UDim2.fromOffset(14, 2), Size = UDim2.fromOffset(72, 72),
+			BackgroundTransparency = 1, Image = "rbxthumb://type=Asset&id=" .. item.id .. "&w=150&h=150" })
+		make("TextLabel", card, { Position = UDim2.fromOffset(4, 74), Size = UDim2.fromOffset(92, 28),
+			BackgroundTransparency = 1, Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = WHITE, TextWrapped = true,
+			Text = item.name })
+		local pin = text("TextButton", card, { Position = UDim2.fromOffset(5, 106), Size = UDim2.fromOffset(43, 22),
+			Text = "Pin" }, 8)
+		local bind = text("TextButton", card, { Position = UDim2.fromOffset(52, 106), Size = UDim2.fromOffset(43, 22),
+			Text = "Key" }, 8)
+		image.MouseButton1Click:Connect(function() play(item) end)
+		pin.MouseButton1Click:Connect(function()
+			if #data.pins >= 8 then hint.Text = "The wheel is full. Remove one first." return end
+			table.insert(data.pins, item)
+			save()
+			refreshWheel()
+		end)
+		bind.MouseButton1Click:Connect(function()
+			waiting = item
+			hint.Text = "Press a key for " .. item.name .. " (Backspace clears its key)"
+		end)
+	end
+
+	local function showPage()
+		for _, result in ipairs(pages:GetCurrentPage()) do
+			addCard({ id = result.Id, name = result.Name })
+		end
+	end
+	local searching = 0
+	local function find(query)
+		searching += 1
+		local mine = searching
+		for _, child in ipairs(list:GetChildren()) do
+			if child:IsA("Frame") then child:Destroy() end
+		end
+		pages, count = nil, 0
+		task.spawn(function()
+			local ok, result = pcall(function()
+				local params = CatalogSearchParams.new()
+				params.SearchKeyword = query
+				params.AssetTypes = { Enum.AvatarAssetType.EmoteAnimation }
+				return game:GetService("AvatarEditorService"):SearchCatalog(params)
+			end)
+			if mine ~= searching then return end
+			if not ok then hint.Text = "Marketplace search failed. Try again." return end
+			pages = result
+			showPage()
+		end)
+	end
+	search.FocusLost:Connect(function(enter) if enter then find(search.Text) end end)
+	more.MouseButton1Click:Connect(function()
+		if not pages or pages.IsFinished then return end
+		local current = pages
+		if pcall(function() current:AdvanceToNextPageAsync() end) and current == pages then showPage() end
+	end)
+
+	local function toggle()
+		panel.Visible = not panel.Visible
+		waiting = nil
+		if panel.Visible and not pages then find(search.Text) end
+	end
+	if UserInputService.TouchEnabled then
+		local button = text("TextButton", gui, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -16, 0, 8),
+			Size = UDim2.fromOffset(76, 34), Text = "EMOTES", BackgroundColor3 = PURPLE, BackgroundTransparency = 0.4 })
+		button.MouseButton1Click:Connect(toggle)
+	end
+
+	keep(UserInputService.InputBegan, function(input)
+		if UserInputService:GetFocusedTextBox() or input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+		local key = input.KeyCode.Name
+		if key == "Period" then toggle() return end
+		if waiting then
+			if key == "Backspace" then
+				for name, item in pairs(data.binds) do
+					if item.id == waiting.id then data.binds[name] = nil end
+				end
+				hint.Text = "Key cleared."
+			elseif key == "W" or key == "A" or key == "S" or key == "D" or key == "Space" then
+				hint.Text = key .. " is used for moving. Pick another key."
+				return
+			else
+				data.binds[key] = waiting
+				hint.Text = key .. " now plays " .. waiting.name
+			end
+			waiting = nil
+			save()
+			return
+		end
+		if data.binds[key] then play(data.binds[key]) end
+	end)
+
+	keep(RunService.Heartbeat, function()
+		local h = getHumanoid()
+		if data.stopOnMove and track and h and (h.MoveDirection.Magnitude > 0.1 or h.Jump) then stop() end
+	end)
+	keep(LocalPlayer.CharacterAdded, stop)
+
+	local emotesMenu = Enum.CoreGuiType.EmotesMenu
+	pcall(function() StarterGui:SetCoreGuiEnabled(emotesMenu, false) end)
+	onCleanup(function()
+		stop()
+		gui:Destroy()
+		pcall(function() StarterGui:SetCoreGuiEnabled(emotesMenu, true) end)
+	end)
+	showMove()
+	refreshWheel()
+end)()
+
+--========================================================
+-- VENOM: one generated head on a back, talks through TTS
+--========================================================
+;(function()
+	local tab = Window:CreateTab("Venom")
+	local prompt = "Venom symbiote head on a long black neck tendril, white jagged eyes, sharp teeth, long red tongue, glossy, detailed"
+	local size, host = 3, LocalPlayer
+	local tool, weld, rest, working = nil, nil, nil, false
+	local amount, goalAmount, clock = 0, 0, 0
+	local nudge, spin = { 0, 0, 0 }, { 0, 0, 0 }
+
+	local lines = {
+		out = { "We are here.", "Did you miss us?", "Finally. Fresh air." },
+		back = { "Fine. We will hide.", "Call us when you need us.", "Going back in." },
+		hello = { "Hello. We are Venom.", "We are listening." },
+		hungry = { "We are always hungry.", "Do you have any snacks?" },
+		joke = { "Why did we cross the road? Someone over there had chocolate." },
+		unsure = { "We do not understand.", "Say that again." },
+	}
+	local function say(kind)
+		local options = lines[kind]
+		speak(options[math.random(#options)])
+	end
+
+	local function owned()
+		if not tool then return false end
+		return tool.Parent == LocalPlayer.Character or tool.Parent == LocalPlayer:FindFirstChildOfClass("Backpack")
+	end
+
+	local function restoreWeld()
+		if weld and weld.Parent then weld.C1 = rest end
+		weld, rest = nil, nil
+	end
+
+	local function comeOut()
+		if working then return end
+		if not (host and host.Parent and getRoot(host)) then
+			notify("Venom", "That player has not spawned.", "Warning")
+			return
+		end
+		working = true
+		if not owned() then
+			-- only one Venom: generate just when you do not already have it
+			local before = toolSet()
+			tool = nil
+			if generate(prompt, size, size, size) then
+				local deadline = os.clock() + 30
+				while alive and not tool and os.clock() < deadline do
+					task.wait(0.2)
+					for item in pairs(toolSet()) do
+						if not before[item] then tool = item break end
+					end
+				end
+			end
+		end
+		local h = getHumanoid()
+		if owned() and h and tool:FindFirstChild("Handle") then
+			h:UnequipTools()
+			h:EquipTool(tool)
+			amount, goalAmount = 0, 1
+			say("out")
+		else
+			notify("Venom", "The Venom head did not arrive.", "Warning")
+		end
+		working = false
+	end
+
+	local function goBack()
+		if goalAmount == 0 then return end
+		goalAmount = 0
+		say("back")
+	end
+
+	-- the head's position on the back is drawn on your screen
+	keep(RunService.Heartbeat, function(dt)
+		local character = LocalPlayer.Character
+		if not (tool and character and tool.Parent == character) or editor or placing then return end
+		local hand = character:FindFirstChild("RightHand") or character:FindFirstChild("Right Arm")
+		local grip = hand and hand:FindFirstChild("RightGrip")
+		local body = host.Parent and host.Character
+		local torso = body and (body:FindFirstChild("UpperTorso") or body:FindFirstChild("Torso"))
+		if not (grip and torso) then return end
+		if weld ~= grip then weld, rest = grip, grip.C1 end
+		clock += dt
+		amount += (goalAmount - amount) * (1 - math.exp(-4 * dt))
+		local sway, bob = math.sin(clock * 1.3) * 0.35 * amount, math.sin(clock * 2.1) * 0.15 * amount
+		local goal = torso.CFrame
+			* CFrame.new(nudge[1] + sway, nudge[2] + 0.2 + 2 * amount + bob, nudge[3] + 0.3 + 1.1 * amount)
+			* CFrame.Angles(math.rad(-10 * amount), math.sin(clock * 0.8) * 0.3 * amount, sway * 0.3)
+			* CFrame.Angles(math.rad(spin[1]), math.rad(spin[2]), math.rad(spin[3]))
+		weld.C1 = goal:ToObjectSpace(hand.CFrame * weld.C0)
+		if goalAmount == 0 and amount < 0.05 then
+			restoreWeld()
+			local h = getHumanoid()
+			if h then h:UnequipTools() end
+		end
+	end)
+
+	local function command(message)
+		local low = message:lower()
+		if low:find("go back") or low:find("hide") or low:find("go in") then goBack()
+		elseif low:find("come out") or low:find("wake") then task.spawn(comeOut)
+		elseif low:find("hello") or low:find("%f[%a]hi%f[%A]") then say("hello")
+		elseif low:find("hungry") or low:find("food") then say("hungry")
+		elseif low:find("joke") then say("joke")
+		elseif low:find("^say ") then speak(message:sub(5))
+		else say("unsure") end
+	end
+
+	tab:AddSection("Venom")
+	playerDropdown(tab, "Player", "__venomHost", function(player) host = player end)
+	tab:AddButton({ Name = "Put it on myself", Callback = function() host = LocalPlayer end })
+	tab:AddButton({ Name = "Come out", Callback = function() task.spawn(comeOut) end })
+	tab:AddButton({ Name = "Go back", Callback = goBack })
+	tab:AddKeybind({ Name = "Venom key", Default = Enum.KeyCode.U,
+		Callback = function() if goalAmount == 1 then goBack() else task.spawn(comeOut) end end })
+	tab:AddTextBox({ Name = "Talk to Venom (not sent to chat)", Callback = function(v)
+		if trim(v) ~= "" then command(trim(v)) end
+	end })
+
+	tab:AddSection("Look and position")
+	tab:AddTextBox({ Name = "Venom prompt", Default = prompt, Callback = function(v) prompt = tostring(v) end })
+	tab:AddSlider({ Name = "Venom size", Min = 1, Max = 10, Increment = 0.5, Default = size,
+		Callback = function(v) size = v end })
+	for i, name in ipairs({ "Venom left / right", "Venom down / up", "Venom front / back" }) do
+		tab:AddSlider({ Name = name, Min = -5, Max = 5, Increment = 0.25, Default = 0,
+			Callback = function(v) nudge[i] = v end })
+	end
+	for i, name in ipairs({ "Venom tilt", "Venom spin", "Venom roll" }) do
+		tab:AddSlider({ Name = name, Min = -180, Max = 180, Increment = 15, Default = 0,
+			Callback = function(v) spin[i] = v end })
+	end
+	tab:AddButton({ Name = "Make a new Venom", Callback = function()
+		restoreWeld()
+		local h = getHumanoid()
+		if h then h:UnequipTools() end
+		if tool then tool:Destroy() end
+		tool, goalAmount = nil, 0
+		task.spawn(comeOut)
+	end })
+
+	keep(Players.PlayerRemoving, function(player)
+		if player == host then
+			host = LocalPlayer
+			goBack()
+		end
+	end)
+	keep(LocalPlayer.CharacterAdded, function()
+		tool, weld, rest, working = nil, nil, nil, false
+		amount, goalAmount = 0, 0
+	end)
+	onCleanup(restoreWeld)
+end)()
+
+--========================================================
+-- GLASS SKIN: gives every NEXUS menu the same look as the UI library
+--========================================================
+;(function()
+	local WHITE = Color3.new(1, 1, 1)
+	local styled = setmetatable({}, { __mode = "k" })
+	local blurs = {}
+
+	local function theme() return Library.Theme end
+
+	local function corner(inst, radius)
+		local c = inst:FindFirstChildOfClass("UICorner") or Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, radius)
+		c.Parent = inst
+	end
+
+	-- the library's bright rim: a white stroke that fades along the sides
+	local function rim(inst, thickness)
+		local stroke = inst:FindFirstChildOfClass("UIStroke") or Instance.new("UIStroke")
+		stroke.Color, stroke.Transparency, stroke.Thickness = WHITE, 0, thickness
+		stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		stroke.Parent = inst
+		if not stroke:FindFirstChildOfClass("UIGradient") then
+			local gradient = Instance.new("UIGradient")
+			gradient.Rotation = 45
+			gradient.Transparency = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, 0.2), NumberSequenceKeypoint.new(0.28, 0.72),
+				NumberSequenceKeypoint.new(0.72, 0.72), NumberSequenceKeypoint.new(1, 0.25),
+			})
+			gradient.Parent = stroke
+		end
+	end
+
+	local function hover(button)
+		if button:FindFirstChildOfClass("UIScale") then return end
+		local scale = Instance.new("UIScale")
+		scale.Parent = button
+		local function to(n)
+			TweenService:Create(scale, TweenInfo.new(0.35, Enum.EasingStyle.Back), { Scale = n }):Play()
+		end
+		keep(button.MouseEnter, function() to(1.04) end)
+		keep(button.MouseLeave, function() to(1) end)
+	end
+
+	local function blur(frame, gui)
+		if blurs[frame] then return end
+		local ok, backdrop = pcall(function()
+			return Library:_Backdrop(frame, 26, function() return gui.Enabled and frame.Visible end)
+		end)
+		if not ok then return end
+		blurs[frame] = backdrop
+		keep(frame.AncestryChanged, function()
+			if not frame:IsDescendantOf(PlayerGui) and blurs[frame] then
+				blurs[frame]:Destroy()
+				blurs[frame] = nil
+			end
+		end)
+	end
+
+	local function paint(inst, gui)
+		if not inst.Parent or inst.Name == "NexusShine" then return end
+		local top = inst.Parent == gui
+		-- these buttons show on/off with their own transparency, so it is left alone
+		local stateful = gui.Name == "NEXUS_Sprint" or gui.Name == "NEXUS_Camera" or gui.Name == "NEXUS_Quick"
+		if inst:IsA("TextLabel") then
+			inst.TextColor3 = inst.TextSize <= 10 and theme().SubText or theme().Text
+		elseif inst:IsA("TextBox") then
+			inst.Font, inst.TextColor3 = Enum.Font.GothamMedium, theme().Text
+			inst.PlaceholderColor3 = theme().SubText
+			if top then
+				inst.BackgroundColor3, inst.BackgroundTransparency = theme().Glass, theme().GlassT
+				corner(inst, 999)
+				blur(inst, gui)
+			else
+				inst.BackgroundColor3, inst.BackgroundTransparency = theme().Shade, theme().ShadeT
+				corner(inst, 9)
+			end
+			rim(inst, 1.1)
+		elseif inst:IsA("TextButton") then
+			inst.Font, inst.TextColor3 = Enum.Font.GothamMedium, theme().Text
+			inst.AutoButtonColor = false
+			if inst.BackgroundTransparency >= 1 then return end
+			if stateful then
+				inst.BackgroundColor3 = theme().Accent
+			else
+				inst.BackgroundColor3, inst.BackgroundTransparency = WHITE, 0.88
+			end
+			if not inst:FindFirstChildOfClass("UICorner") then corner(inst, 14) end
+			rim(inst, 1)
+		elseif inst:IsA("Frame") and inst.BackgroundTransparency < 1 and inst.Size.X.Offset ~= 5 then
+			if top then
+				inst.BackgroundColor3, inst.BackgroundTransparency = theme().Glass, theme().GlassT
+				corner(inst, 26)
+				rim(inst, 1.6)
+				local tint = inst:FindFirstChildOfClass("UIGradient")
+				if tint then tint:Destroy() end
+				blur(inst, gui)
+			else
+				-- rows such as the leaderboard entries
+				if inst.BackgroundColor3 ~= PURPLE then inst.BackgroundTransparency = theme().RowT end
+				corner(inst, 20)
+				rim(inst, 1)
+			end
+		end
+	end
+
+	local function add(inst, gui)
+		if not (inst:IsA("GuiObject")) then return end
+		styled[inst] = gui
+		-- wait a moment so corners and strokes made by the script already exist
+		task.defer(paint, inst, gui)
+	end
+
+	local function watch(gui)
+		if not (gui:IsA("ScreenGui") and gui.Name:sub(1, 6) == "NEXUS_") then return end
+		for _, inst in ipairs(gui:GetDescendants()) do add(inst, gui) end
+		keep(gui.DescendantAdded, function(inst) add(inst, gui) end)
+	end
+	for _, gui in ipairs(PlayerGui:GetChildren()) do watch(gui) end
+	keep(PlayerGui.ChildAdded, watch)
+
+	-- repaint when the theme is changed in Settings
+	local current, clock = Library.CurrentTheme, 0
+	keep(RunService.Heartbeat, function(dt)
+		clock += dt
+		if clock < 1 or current == Library.CurrentTheme then return end
+		clock, current = 0, Library.CurrentTheme
+		for inst, gui in pairs(styled) do paint(inst, gui) end
+	end)
+
+	onCleanup(function()
+		for _, backdrop in pairs(blurs) do backdrop:Destroy() end
+		table.clear(blurs)
+	end)
+end)()
+
+--========================================================
+-- SCRIPT NAME
+--========================================================
+;(function()
+	local function renamed(text)
+		return (tostring(text):gsub("NEXUS", function() return ENV.NexusName end))
+	end
+
+	local baseNotify = notify
+	notify = function(title, content, kind)
+		baseNotify(renamed(title), renamed(content), kind)
+	end
+
+	-- the other menus: control pad, leaderboard and so on
+	local function watch(gui)
+		if not (gui:IsA("ScreenGui") and gui.Name:sub(1, 6) == "NEXUS_") then return end
+		local function add(item)
+			if not (item:IsA("TextLabel") or item:IsA("TextButton")) then return end
+			local function fix()
+				if ENV.NexusName ~= "NEXUS" and item.Text:find("NEXUS", 1, true)
+					and not ENV.NexusName:find("NEXUS", 1, true) then
+					item.Text = renamed(item.Text)
+				end
+			end
+			fix()
+			keep(item:GetPropertyChangedSignal("Text"), fix)
+		end
+		for _, item in ipairs(gui:GetDescendants()) do add(item) end
+		keep(gui.DescendantAdded, add)
+	end
+	for _, gui in ipairs(PlayerGui:GetChildren()) do watch(gui) end
+	keep(PlayerGui.ChildAdded, watch)
+
+	local typed = ENV.NexusName
+	Settings:AddSection("Script name")
+	Settings:AddTextBox({ Name = "Script name", Flag = "__scriptName", Default = ENV.NexusName,
+		Callback = function(v) typed = tostring(v) end })
+	Settings:AddButton({ Name = "Save name", Callback = function()
+		local name = trim(typed)
+		if name == "" or (utf8.len(name) or 99) > 20 then
+			notify("Script name", "Use 1 to 20 characters.", "Warning")
+			return
+		end
+		if not (writefile and pcall(writefile, "NEXUS_name.txt", name)) then
+			notify("Script name", "Your executor cannot save files.", "Warning")
+			return
+		end
+		notify("Script name", "Saved. Run the script again to see " .. name .. " everywhere.", "Success")
+	end })
+end)()
+
+--========================================================
+-- BUTTON HOVER ANIMATIONS
+--========================================================
+;(function()
+	local style = "Nexus"
+	local hooked = setmetatable({}, { __mode = "k" })
+
+	local function tween(object, time, goal, easing)
+		TweenService:Create(object, TweenInfo.new(time, easing or Enum.EasingStyle.Quint), goal):Play()
+	end
+
+	-- a light streak that sweeps across the button
+	local function shine(target)
+		if target:FindFirstChildOfClass("UIListLayout") or target:FindFirstChildOfClass("UIGridLayout") then return end
+		local old = target:FindFirstChild("NexusShine")
+		if old then old:Destroy() end
+		local streak = Instance.new("Frame")
+		streak.Name, streak.Size = "NexusShine", UDim2.fromScale(1, 1)
+		streak.BackgroundColor3, streak.BorderSizePixel = Color3.new(1, 1, 1), 0
+		streak.Active, streak.ZIndex = false, target.ZIndex + 1
+		local round = target:FindFirstChildOfClass("UICorner")
+		if round then round:Clone().Parent = streak end
+		local gradient = Instance.new("UIGradient")
+		gradient.Rotation, gradient.Offset = 20, Vector2.new(-1, 0)
+		gradient.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.35, 1),
+			NumberSequenceKeypoint.new(0.5, 0.55), NumberSequenceKeypoint.new(0.65, 1),
+			NumberSequenceKeypoint.new(1, 1),
+		})
+		gradient.Parent = streak
+		streak.Parent = target
+		tween(gradient, 0.55, { Offset = Vector2.new(1, 0) }, Enum.EasingStyle.Sine)
+		task.delay(0.6, function() streak:Destroy() end)
+	end
+
+	local function hook(button)
+		if not button:IsA("GuiButton") or hooked[button] then return end
+		hooked[button] = true
+		local target, scale, stroke, rest, over, pass = nil, nil, nil, nil, false, 0
+
+		-- some buttons are invisible click areas, so their row is what moves
+		local function find()
+			target = button
+			if button.BackgroundTransparency >= 1 and button:IsA("TextButton") and button.Text == ""
+				and button.Parent:IsA("GuiObject") then
+				target = button.Parent
+			end
+		end
+
+		local function leave()
+			over = false
+			pass += 1
+			if not target then return end
+			if scale then tween(scale, 0.25, { Scale = 1 }) end
+			if stroke and rest then tween(stroke, 0.25, { Color = rest[1], Thickness = rest[2] }) end
+			tween(target, 0.2, { Rotation = 0 })
+		end
+
+		keep(button.MouseEnter, function()
+			find()
+			if style == "None" then return end
+			over = true
+			pass += 1
+			local mine = pass
+			local pop = style == "Bounce" or style == "Nexus" or style == "Pop" or style == "Pop + glow"
+			if pop then
+				scale = target:FindFirstChild("NexusHover")
+				if not scale and not target:FindFirstChildOfClass("UIScale") then
+					scale = Instance.new("UIScale")
+					scale.Name, scale.Parent = "NexusHover", target
+				end
+				if scale then
+					if style == "Bounce" then
+						tween(scale, 0.6, { Scale = 1.1 }, Enum.EasingStyle.Elastic)
+					else
+						tween(scale, 0.3, { Scale = 1.07 }, Enum.EasingStyle.Back)
+					end
+				end
+			end
+			if style == "Nexus" or style == "Glow" or style == "Pop + glow" then
+				stroke = target:FindFirstChildOfClass("UIStroke")
+				if stroke then
+					rest = rest or { stroke.Color, stroke.Thickness }
+					tween(stroke, 0.25, { Color = Library.Theme.Accent, Thickness = rest[2] + 1.4 })
+				end
+			end
+			if style == "Nexus" or style == "Shine" then shine(target) end
+			if style == "Tilt" then tween(target, 0.25, { Rotation = -3 }, Enum.EasingStyle.Back) end
+			if style == "Rainbow" then
+				stroke = target:FindFirstChildOfClass("UIStroke")
+				if stroke then
+					rest = rest or { stroke.Color, stroke.Thickness }
+					stroke.Thickness = rest[2] + 1.4
+					task.spawn(function()
+						while over and mine == pass and stroke.Parent do
+							stroke.Color = Color3.fromHSV(os.clock() * 0.5 % 1, 0.8, 1)
+							task.wait()
+						end
+					end)
+				end
+			end
+			if style == "Nexus" or style == "Wiggle" then
+				task.spawn(function()
+					local angles = style == "Nexus" and { -2, 1.5, 0 } or { -4, 4, -2, 2, 0 }
+					for _, angle in ipairs(angles) do
+						if not over or mine ~= pass then return end
+						tween(target, 0.07, { Rotation = angle }, Enum.EasingStyle.Sine)
+						task.wait(0.07)
+					end
+				end)
+			end
+		end)
+		keep(button.MouseLeave, leave)
+		-- a quick squish on click or tap
+		keep(button.MouseButton1Down, function()
+			if style ~= "None" and scale then tween(scale, 0.08, { Scale = 0.94 }) end
+		end)
+		keep(button.MouseButton1Up, function()
+			if scale then tween(scale, 0.25, { Scale = over and 1.07 or 1 }, Enum.EasingStyle.Back) end
+		end)
+	end
+
+	local watched = {}
+	local function watch(gui)
+		if watched[gui] or not gui:IsA("ScreenGui") then return end
+		if not (gui.Name:sub(1, 6) == "NEXUS_" or gui.Name:sub(1, 11) == "LiquidGlass") then return end
+		watched[gui] = true
+		for _, item in ipairs(gui:GetDescendants()) do hook(item) end
+		keep(gui.DescendantAdded, hook)
+	end
+	-- the menu library may place its windows outside PlayerGui
+	local places = { PlayerGui }
+	pcall(function() table.insert(places, game:GetService("CoreGui")) end)
+	pcall(function() table.insert(places, gethui()) end)
+	for _, place in ipairs(places) do
+		pcall(function()
+			for _, gui in ipairs(place:GetChildren()) do watch(gui) end
+			keep(place.ChildAdded, watch)
+		end)
+	end
+
+	Settings:AddSection("Button hover")
+	Settings:AddDropdown({ Name = "Hover animation", Flag = "__hoverStyle", Default = style,
+		Options = { "Nexus", "Pop + glow", "Pop", "Glow", "Wiggle",
+		"Shine", "Bounce", "Tilt", "Rainbow", "None" },
+		Callback = function(v) style = v or style end })
+end)()
+
 refreshBoard()
 if restoreSession then Library:LoadConfig("session") else Library:LoadAutoload() end
 -- restore what was saved, then keep saving
@@ -2800,3 +4610,814 @@ notify("Loaded. X saves a spot, Z goes there and back.")
 
 onCleanup(ENV.NexusPlaceCleanup)
 end)()
+
+--========================================================
+-- JARVIS EXTRA COMMANDS: chains, macros, moves, tricks, games
+-- Everything here moves your own character or sends messages.
+--========================================================
+;(function()
+	local HttpService = game:GetService("HttpService")
+	local FILE = "NEXUS_jarvis_macros.json"
+	local macros = {}
+	pcall(function() macros = HttpService:JSONDecode(readfile(FILE)) end)
+	local token, spinning, moonwalk, busy, track = 0, false, false, false, nil
+
+	local IDS = {
+		R6 = { wave = 128777973, point = 128853357, cheer = 129423030, laugh = 129423131,
+			["dance 1"] = 182435998, ["dance 2"] = 182436842, ["dance 3"] = 182436935 },
+		R15 = { wave = 507770239, point = 507770453, cheer = 507770677, laugh = 507770818,
+			["dance 1"] = 507771019, ["dance 2"] = 507776043, ["dance 3"] = 507777268 },
+	}
+	local function stopAnim()
+		if track then track:Stop(0.2) track = nil end
+	end
+	local function anim(name)
+		local h, animator = getHumanoid(), getAnimator()
+		if not (h and animator) then return false end
+		stopAnim()
+		local animation = Instance.new("Animation")
+		animation.AnimationId = "rbxassetid://" .. IDS[h.RigType == Enum.HumanoidRigType.R6 and "R6" or "R15"][name]
+		local ok, new = pcall(function() return animator:LoadAnimation(animation) end)
+		if not ok then return false end
+		new.Priority, new.Looped = Enum.AnimationPriority.Action, name:find("dance") ~= nil
+		new:Play(0.2)
+		track = new
+		return true
+	end
+
+	local function flip(axis, turns, lift)
+		local h, root = getHumanoid(), getRoot()
+		if busy or not (h and root) or root.Anchored then return false end
+		busy = true
+		h:ChangeState(Enum.HumanoidStateType.Physics)
+		root.AssemblyLinearVelocity = Vector3.new(0, lift, 0)
+		local facing, t = root.CFrame.Rotation, 0
+		while t < 0.75 and root.Parent do
+			t += RunService.Heartbeat:Wait()
+			local a = math.pi * 2 * turns * math.min(t / 0.75, 1)
+			root.CFrame = CFrame.new(root.Position) * facing * CFrame.Angles(axis.X * a, axis.Y * a, axis.Z * a)
+			root.AssemblyAngularVelocity = Vector3.zero
+		end
+		h:ChangeState(Enum.HumanoidStateType.GettingUp)
+		busy = false
+		return true
+	end
+
+	-- walks through points given relative to where you start; "stop" cancels
+	local function walk(points)
+		token += 1
+		local run, h, root = token, getHumanoid(), getRoot()
+		if not (h and root) then return false end
+		local start = root.CFrame
+		for _, point in ipairs(points) do
+			local goal = (start * CFrame.new(point[1], 0, point[2])).Position
+			h:MoveTo(goal)
+			local deadline = os.clock() + 6
+			while run == token and alive and os.clock() < deadline
+				and ((goal - root.Position) * Vector3.new(1, 0, 1)).Magnitude > 2.5 do
+				task.wait(0.1)
+			end
+			if run ~= token or not alive then return false end
+		end
+		return true
+	end
+	local function shape(kind, size)
+		local points = {}
+		if kind == "square" then
+			points = { { 0, -size }, { size, -size }, { size, 0 }, { 0, 0 } }
+		elseif kind == "zigzag" then
+			for i = 1, 6 do points[i] = { (i % 2 == 0) and -size / 2 or size / 2, -i * size / 2 } end
+		else
+			for i = 0, 32 do
+				local a = i / 32 * math.pi * 2
+				if kind == "circle" then
+					points[#points + 1] = { math.cos(a) * size - size, math.sin(a) * size }
+				elseif kind == "heart" then
+					points[#points + 1] = { math.sin(a) ^ 3 * size,
+						-(13 * math.cos(a) - 5 * math.cos(2 * a) - 2 * math.cos(3 * a) - math.cos(4 * a)) / 16 * size }
+				else -- figure eight
+					points[#points + 1] = { math.sin(a) * size, math.sin(a) * math.cos(a) * size }
+				end
+			end
+		end
+		return walk(points)
+	end
+
+	local function face(position)
+		local root = getRoot()
+		if root then root.CFrame = CFrame.lookAt(root.Position, Vector3.new(position.X, root.Position.Y, position.Z)) end
+	end
+
+	local HELP = {
+		moves = "walk forward/back/left/right 10, walk to NAME, face NAME, turn around, face left, dash, super jump, jump 3 times, freeze, unfreeze, lie down, stand up, fast, slow, normal speed",
+		tricks = "backflip, frontflip, side flip, tornado, spin, moonwalk, show off, circle, square, heart, zigzag, figure eight",
+		fun = "wave, cheer, laugh, point, dance 1/2/3, greet NAME, roll dice, flip coin, 8ball QUESTION, pick A or B, count to 5",
+		tools = "make me X, put it on my head, move it up 2, turn it 45, flip it, reset it, delete it, equip NAME, unequip, inventory",
+		more = "A then B then C, repeat 3 jump, wait 2, macro NAME = A then B, do NAME, macros, who is here, how far is NAME, time, stop",
+	}
+
+	ENV.JarvisExtra = function(p, low, cmd, tell, findPlayer, run)
+		local owner = p == LocalPlayer
+		local h, root = getHumanoid(), getRoot()
+		local function done(ok, text) tell(p, ok == false and "I cannot do that right now." or text or "Done.") return true end
+		local amount = tonumber(low:match("%d+%.?%d*"))
+
+		if low == "stop" or low == "stop everything" then
+			token += 1
+			spinning, moonwalk = false, false
+			stopAnim()
+			if h then h.AutoRotate = true if root then h:MoveTo(root.Position) end end
+			if root then root.Anchored = false end
+			return false -- let the built-in stop finish the job
+		end
+
+		-- saved macros (only you can create them)
+		local name, steps = cmd:match("^[Mm]acro%s+([%w_]+)%s*=%s*(.+)$")
+		if name then
+			if not owner then return done(true, "Only my owner can save macros.") end
+			macros[name:lower()] = steps
+			pcall(function() writefile(FILE, HttpService:JSONEncode(macros)) end)
+			return done(true, "Saved macro " .. name .. ". Say do " .. name .. ".")
+		end
+		if low == "macros" then
+			local names = {}
+			for key in pairs(macros) do table.insert(names, key) end
+			return done(true, #names > 0 and "Macros: " .. table.concat(names, ", ") or "No macros saved.")
+		end
+		local macro = low:match("^do%s+([%w_]+)$")
+		if macro and macros[macro] then cmd = macros[macro] low = cmd:lower() end
+
+		-- chains: up to 10 steps, one after another
+		if low:find(" then ", 1, true) then
+			token += 1
+			local mine, count, start = token, 0, 1
+			while mine == token and count < 10 do
+				local first, last = low:find(" then ", start, true)
+				local part = trim(cmd:sub(start, first and first - 1 or #cmd))
+				-- a step may walk and raise the token itself, so follow it
+				if part ~= "" then run(p, part) count += 1 mine = token end
+				if not first then break end
+				start = last + 1
+				task.wait(0.4)
+			end
+			return true
+		end
+		local times, what = low:match("^repeat%s+(%d+)%s+(.+)$")
+		if times and not what:find("^repeat") then
+			local part = trim(cmd:sub(#cmd - #what + 1))
+			for _ = 1, math.min(tonumber(times), 10) do
+				run(p, part)
+				task.wait(0.8)
+			end
+			return true
+		end
+		if low:find("^wait %d") then task.wait(math.min(amount, 30)) return true end
+		if low == "help" or low == "commands" then return done(true, "Say help moves, help tricks, help fun, help tools or help more.") end
+		local topic = low:match("^help (%a+)$")
+		if topic and HELP[topic] then return done(true, HELP[topic]) end
+
+		-- moving
+		local direction = low:match("^walk (%a+)")
+		local offsets = { forward = { 0, -1 }, back = { 0, 1 }, backward = { 0, 1 }, left = { -1, 0 }, right = { 1, 0 } }
+		if direction and offsets[direction] then
+			local n = math.min(amount or 10, 100)
+			return done(walk({ { offsets[direction][1] * n, offsets[direction][2] * n } }))
+		end
+		local target = low:match("^walk to (.+)$")
+		if target then
+			local other = target == "me" and p or findPlayer(target)
+			local theirs = other and getRoot(other)
+			if not (theirs and root and h) then return done(false) end
+			h:MoveTo((theirs.CFrame * CFrame.new(0, 0, 4)).Position)
+			return done(true, "On my way.")
+		end
+		target = low:match("^face (.+)$") or low:match("^look at (.+)$")
+		if target and root then
+			local turns = { left = math.pi / 2, right = -math.pi / 2, back = math.pi }
+			if turns[target] then root.CFrame *= CFrame.Angles(0, turns[target], 0) return done() end
+			local other = target == "me" and p or findPlayer(target)
+			if not (other and getRoot(other)) then return done(true, "I cannot find that player.") end
+			face(getRoot(other).Position)
+			return done()
+		end
+		if low == "turn around" and root then root.CFrame *= CFrame.Angles(0, math.pi, 0) return done() end
+		if low == "dash" and root and h then
+			local aim = h.MoveDirection.Magnitude > 0.1 and h.MoveDirection or root.CFrame.LookVector
+			root.AssemblyLinearVelocity = aim * 120 + Vector3.new(0, 15, 0)
+			return done()
+		end
+		if low == "super jump" and root then root.AssemblyLinearVelocity = Vector3.new(0, 120, 0) return done() end
+		if low:find("^jump %d") and h then
+			for _ = 1, math.min(amount, 10) do
+				h.Jump = true
+				task.wait(0.8)
+			end
+			return done()
+		end
+		if low == "freeze" and root then root.Anchored = true return done(true, "Frozen. Say unfreeze.") end
+		if low == "unfreeze" and root then root.Anchored = false return done() end
+		if low == "lie down" and root and h then
+			h.PlatformStand = true
+			root.CFrame *= CFrame.Angles(math.rad(90), 0, 0)
+			return done(true, "Say stand up.")
+		end
+		if low == "stand up" and h then
+			h.PlatformStand, h.Sit = false, false
+			h:ChangeState(Enum.HumanoidStateType.GettingUp)
+			return done()
+		end
+		local speeds = { fast = 40, slow = 8, ["normal speed"] = 16 }
+		if speeds[low] and h then h.WalkSpeed = speeds[low] return done() end
+
+		-- tricks and shapes
+		local flips = { backflip = { Vector3.new(1, 0, 0), 1, 55 }, frontflip = { Vector3.new(-1, 0, 0), 1, 55 },
+			["side flip"] = { Vector3.new(0, 0, 1), 1, 55 }, tornado = { Vector3.new(0, 1, 0), 3, 70 } }
+		if flips[low] then return done(flip(table.unpack(flips[low]))) end
+		if low == "show off" then
+			for _, key in ipairs({ "backflip", "frontflip", "side flip", "tornado" }) do
+				flip(table.unpack(flips[key]))
+				task.wait(0.35)
+			end
+			return done()
+		end
+		if low == "spin" then spinning = true return done(true, "Spinning. Say stop spinning.") end
+		if low == "stop spinning" then spinning = false return done() end
+		if low == "moonwalk" and h then moonwalk, h.AutoRotate = true, false return done() end
+		if low == "stop moonwalk" and h then moonwalk, h.AutoRotate = false, true return done() end
+		local kind = low:match("^walk a (.+)$") or low
+		if kind == "circle" or kind == "square" or kind == "heart" or kind == "zigzag" or kind == "figure eight" then
+			task.spawn(shape, kind, 12)
+			return done(true, "Watch this.")
+		end
+
+		-- emotes
+		local emoteName = low == "dance" and "dance " .. math.random(1, 3) or low
+		if IDS.R6[emoteName] then return done(anim(emoteName)) end
+		if low == "stop dancing" then stopAnim() return done() end
+		target = low:match("^greet (.+)$")
+		if target then
+			local other = target == "me" and p or findPlayer(target)
+			if not (other and getRoot(other)) then return done(true, "I cannot find that player.") end
+			face(getRoot(other).Position)
+			anim("wave")
+			return done(true, "Hello, " .. other.DisplayName .. ".")
+		end
+
+		-- games and information
+		if low == "roll dice" or low == "roll a dice" then return done(true, "You rolled " .. math.random(1, 6) .. ".") end
+		if low == "flip coin" or low == "flip a coin" then return done(true, math.random(2) == 1 and "Heads." or "Tails.") end
+		if low:find("^8ball ") then
+			local answers = { "Yes.", "No.", "Maybe.", "Definitely.", "Ask again later.", "I doubt it." }
+			return done(true, answers[math.random(#answers)])
+		end
+		local a, b = cmd:match("^[Pp]ick (.-) or (.+)$")
+		if a then return done(true, "I pick " .. (math.random(2) == 1 and a or b) .. ".") end
+		if low:find("^count to %d") then
+			for i = 1, math.min(amount, 10) do
+				tell(p, tostring(i))
+				task.wait(1.2)
+			end
+			return true
+		end
+		if low == "who is here" then
+			local names = {}
+			for _, other in ipairs(Players:GetPlayers()) do table.insert(names, other.DisplayName) end
+			return done(true, table.concat(names, ", "))
+		end
+		target = low:match("^how far is (.+)$")
+		if target then
+			local other = findPlayer(target)
+			local theirs = other and getRoot(other)
+			if not (theirs and root) then return done(true, "I cannot find that player.") end
+			return done(true, other.DisplayName .. " is " .. math.floor((theirs.Position - root.Position).Magnitude) .. " studs away.")
+		end
+		if low == "time" or low == "what time is it" then return done(true, "It is " .. os.date("%H:%M") .. " here.") end
+
+		-- tools
+		if low == "inventory" or low == "unequip" or low == "reset it" or low:find("^equip ") then
+			if low == "unequip" and h then h:UnequipTools() return done() end
+			if low == "reset it" then
+				for tool, grip in pairs(originalGrips) do
+					if tool.Parent == LocalPlayer.Character then regrip(tool, grip) end
+				end
+				return done()
+			end
+			local names, wanted = {}, low:match("^equip (.+)$")
+			for tool in pairs(toolSet()) do
+				table.insert(names, tool.Name)
+				if wanted and h and tool.Name:lower():find(wanted, 1, true) then
+					h:EquipTool(tool)
+					return done(true, "Holding " .. tool.Name .. ".")
+				end
+			end
+			if wanted then return done(true, "I do not have that tool.") end
+			return done(true, #names > 0 and table.concat(names, ", ") or "I have no tools.")
+		end
+		if low == "flip it" then run(p, "tilt it 180") return true end
+
+		return false
+	end
+
+	keep(RunService.Heartbeat, function(dt)
+		local h, root = getHumanoid(), getRoot()
+		if not (h and root) or busy then return end
+		if spinning then
+			root.CFrame *= CFrame.Angles(0, 8 * dt, 0)
+		elseif moonwalk and h.MoveDirection.Magnitude > 0.1 then
+			root.CFrame = CFrame.lookAt(root.Position, root.Position - h.MoveDirection)
+		end
+	end)
+	keep(LocalPlayer.CharacterAdded, function()
+		token += 1
+		spinning, moonwalk, busy, track = false, false, false, nil
+	end)
+	onCleanup(function()
+		token += 1
+		spinning, moonwalk = false, false
+		stopAnim()
+		local h = getHumanoid()
+		if h then h.AutoRotate = true end
+	end)
+end)()
+
+--========================================================
+-- TTS AUTO-ON: learns the game's TTS switch once, then removes the tracker
+--========================================================
+;(function()
+	local HttpService = game:GetService("HttpService")
+	local FILE = "NEXUS_tts_toggle_" .. tostring(game.PlaceId) .. ".json"
+	local saved, original, listening, found = nil, nil, false, nil
+	local status
+
+	local function pathOf(item)
+		local path = {}
+		while item and item ~= game do
+			table.insert(path, 1, item.Name)
+			item = item.Parent
+		end
+		return item == game and path or nil
+	end
+	local function resolve(path)
+		local item = game
+		for i, name in ipairs(path) do
+			item = i == 1 and game:GetService(name) or item:WaitForChild(name, 10)
+			if not item then return nil end
+		end
+		return item
+	end
+	-- only plain values can be saved; anything else is refused
+	local function pack(value, depth)
+		local kind = typeof(value)
+		if kind == "string" or kind == "number" or kind == "boolean" then return value end
+		if kind == "Instance" then
+			local path = pathOf(value)
+			if path then return { __instance = path } end
+		end
+		if kind == "table" and depth < 4 then
+			local out = {}
+			for k, v in pairs(value) do out[k] = pack(v, depth + 1) end
+			return out
+		end
+		error("cannot save a " .. kind)
+	end
+	local function unpackValue(value)
+		if type(value) ~= "table" then return value end
+		if value.__instance then return resolve(value.__instance) end
+		local out = {}
+		for k, v in pairs(value) do out[k] = unpackValue(v) end
+		return out
+	end
+
+	local function removeTracker()
+		listening = false
+		if original then
+			hookmetamethod(game, "__namecall", original)
+			original = nil
+		end
+	end
+
+	local function turnOn()
+		if not saved then return false end
+		local remote = resolve(saved.path)
+		if not remote then return false end
+		local args = {}
+		for i = 1, saved.count do args[i] = unpackValue(saved.args[i]) end
+		return (pcall(function()
+			if remote:IsA("RemoteFunction") then
+				remote:InvokeServer(table.unpack(args, 1, saved.count))
+			else
+				remote:FireServer(table.unpack(args, 1, saved.count))
+			end
+		end))
+	end
+
+	local function looksRight(name, args)
+		name = string.lower(name) -- no method calls inside the watcher
+		if name == "event_text_to_speech_dialog" then return false end -- that one speaks
+		if not (string.find(name, "tts") or string.find(name, "speech") or string.find(name, "voice")) then return false end
+		for i = 1, args.n do
+			if args[i] == false then return false end -- that was switching it off
+		end
+		return true
+	end
+
+	local function startTracker()
+		if not (hookmetamethod and getnamecallmethod) then
+			notify("TTS", "Your executor cannot watch remotes.", "Error")
+			return
+		end
+		removeTracker()
+		listening, found = true, nil
+		local old
+		old = hookmetamethod(game, "__namecall", function(self, ...)
+			local method = getnamecallmethod()
+			if listening and not found and (method == "FireServer" or method == "InvokeServer")
+				and not (checkcaller and checkcaller()) and typeof(self) == "Instance" then
+				local args = table.pack(...)
+				if looksRight(self.Name, args) then found = { remote = self, args = args } end
+			end
+			if setnamecallmethod then setnamecallmethod(method) end
+			return old(self, ...)
+		end)
+		original = old
+		status:Set("Watching. Now turn TTS ON with the game's own switch.")
+
+		task.spawn(function()
+			local deadline = os.clock() + 120
+			while alive and listening and not found and os.clock() < deadline do task.wait(0.2) end
+			if not listening then return end
+			removeTracker()
+			if not found then
+				status:Set("No TTS switch seen. If it is off, turn it on after pressing Find again.")
+				return
+			end
+			local ok, err = pcall(function()
+				local packed = {}
+				for i = 1, found.args.n do packed[i] = pack(found.args[i], 0) end
+				saved = { path = assert(pathOf(found.remote)), args = packed, count = found.args.n }
+				writefile(FILE, HttpService:JSONEncode(saved))
+			end)
+			status:Set(ok and ("Saved " .. found.remote.Name .. ". Tracker removed.") or "Could not save: " .. tostring(err))
+		end)
+	end
+
+	TTSTab:AddSection("Turn TTS on automatically")
+	status = TTSTab:AddLabel("Not set up for this game")
+	TTSTab:AddButton({ Name = "Find my TTS switch", Callback = startTracker })
+	TTSTab:AddButton({ Name = "Turn TTS on now", Callback = function()
+		notify("TTS", turnOn() and "Sent the switch." or "Find the switch first.")
+	end })
+	TTSTab:AddButton({ Name = "Forget saved switch", Confirm = true, Callback = function()
+		removeTracker()
+		saved = nil
+		if delfile then pcall(delfile, FILE) end
+		status:Set("Not set up for this game")
+	end })
+
+	pcall(function() saved = HttpService:JSONDecode(readfile(FILE)) end)
+	if saved and saved.path then
+		status:Set("Saved switch found. TTS turns on when the script loads.")
+		task.delay(2, function() if alive then turnOn() end end)
+	end
+	onCleanup(removeTracker)
+end)()
+
+--========================================================
+-- SMARTER JARVIS: typos, everyday wording, maths, reminders, "again", Christmas
+--========================================================
+;(function()
+	local previous = ENV.JarvisExtra
+	local lastCommand = {}
+	local words = { "jump", "dance", "wave", "backflip", "frontflip", "tornado", "follow", "spin", "moonwalk",
+		"cheer", "laugh", "point", "freeze", "unfreeze", "dash", "heart", "circle", "square", "zigzag",
+		"inventory", "unequip", "delete", "help" }
+	local same = {
+		hop = "jump", boogie = "dance", groove = "dance", hi = "wave", hello = "wave", halt = "stop",
+		["do a flip"] = "backflip", flip = "backflip", ["do a backflip"] = "backflip",
+		["stop moving"] = "stop", ["shut up"] = "stop", ["sit down"] = "sit", ["get up"] = "stand up",
+	}
+
+	local function distance(a, b)
+		local row = {}
+		for j = 0, #b do row[j] = j end
+		for i = 1, #a do
+			local diagonal = row[0]
+			row[0] = i
+			for j = 1, #b do
+				local above = row[j]
+				row[j] = math.min(above + 1, row[j - 1] + 1, diagonal + (a:byte(i) == b:byte(j) and 0 or 1))
+				diagonal = above
+			end
+		end
+		return row[#b]
+	end
+
+	ENV.JarvisExtra = function(p, low, cmd, tell, findPlayer, run)
+		local id = p.UserId
+		if low == "again" or low == "do that again" or low == "one more time" then
+			if lastCommand[id] then run(p, lastCommand[id]) else tell(p, "There is nothing to repeat yet.") end
+			return true
+		end
+		lastCommand[id] = cmd
+
+		if same[low] then run(p, same[low]) return true end
+
+		-- one mistyped letter in a single-word command
+		if #low >= 4 and not low:find(" ") and not table.find(words, low) then
+			for _, word in ipairs(words) do
+				if distance(low, word) == 1 then run(p, word) return true end
+			end
+		end
+
+		local a, op, b = low:match("^what is (%-?[%d%.]+)%s*([%+%-%*/x])%s*(%-?[%d%.]+)$")
+		if not a then a, op, b = low:match("^calculate (%-?[%d%.]+)%s*([%+%-%*/x])%s*(%-?[%d%.]+)$") end
+		a, b = tonumber(a), tonumber(b)
+		if a and b then
+			local result
+			if op == "+" then result = a + b elseif op == "-" then result = a - b
+			elseif op == "/" then result = b ~= 0 and a / b or nil else result = a * b end
+			tell(p, result and ("That is " .. string.format("%.10g", result) .. ".") or "I cannot divide by zero.")
+			return true
+		end
+
+		local seconds, what = low:match("^remind me in (%d+) seconds? to (.+)$")
+		if not seconds then
+			seconds, what = low:match("^remind me in (%d+) minutes? to (.+)$")
+			seconds = seconds and tonumber(seconds) * 60
+		end
+		if seconds then
+			seconds = math.min(tonumber(seconds), 3600)
+			tell(p, "I will remind you.")
+			task.delay(seconds, function() if alive then tell(p, "Reminder: " .. what) end end)
+			return true
+		end
+
+		if low == "merry christmas" then
+			run(p, "wave")
+			tell(p, "Merry Christmas, " .. p.DisplayName .. "!")
+			return true
+		end
+		if low == "christmas show" then
+			tell(p, "Starting the Christmas show.")
+			run(p, "dance 2 then wait 3 then backflip then tornado then cheer")
+			return true
+		end
+		local gift = low:match("^gift me (.+)$")
+		if gift then run(p, "make me a wrapped Christmas present with " .. gift) return true end
+		if low == "santa hat" then run(p, "make me a santa hat on my head") return true end
+
+		return previous and previous(p, low, cmd, tell, findPlayer, run) or false
+	end
+end)()
+
+--========================================================
+-- JARVIS BRAIN: whole sentences, pronouns, memory, awareness, watchers
+--========================================================
+;(function()
+	local HttpService = game:GetService("HttpService")
+	local FILE = "NEXUS_jarvis_memory.json"
+	local memory, lastPlayer, watches = {}, {}, {}
+	pcall(function() memory = HttpService:JSONDecode(readfile(FILE)) end)
+	local previous = ENV.JarvisExtra
+
+	local function mine(p)
+		local key = tostring(p.UserId)
+		memory[key] = memory[key] or {}
+		return memory[key]
+	end
+	local function save() pcall(function() writefile(FILE, HttpService:JSONEncode(memory)) end) end
+
+	local KNOWN = { "make me ", "walk ", "follow", "face ", "greet ", "jump", "dance", "wave", "cheer", "laugh",
+		"point", "backflip", "frontflip", "side flip", "tornado", "spin", "moonwalk", "stop", "sit", "stand up",
+		"lie down", "freeze", "unfreeze", "dash", "super jump", "turn", "move it", "put it", "delete it", "flip it",
+		"reset it", "equip ", "unequip", "show off", "heart", "circle", "square", "zigzag", "figure eight", "say ",
+		"wait ", "repeat ", "tp ", "fast", "slow", "normal speed" }
+	local function isKnown(text)
+		for _, start in ipairs(KNOWN) do
+			if text:sub(1, #start) == start then return true end
+		end
+		return false
+	end
+
+	local PHRASES = {
+		{ "^go over to (.+)$", "walk to %1" }, { "^walk over to (.+)$", "walk to %1" },
+		{ "^run over to (.+)$", "walk to %1" }, { "^run to (.+)$", "walk to %1" }, { "^head to (.+)$", "walk to %1" },
+		{ "^come over here$", "walk to me" }, { "^come over$", "walk to me" }, { "^get over here$", "walk to me" },
+		{ "^wave at (.+)$", "greet %1" }, { "^wave to (.+)$", "greet %1" }, { "^say hi to (.+)$", "greet %1" },
+		{ "^say hello to (.+)$", "greet %1" }, { "^do a dance$", "dance" }, { "^bust a move$", "dance" },
+		{ "^give me (.+)$", "make me %1" }, { "^create me (.+)$", "make me %1" }, { "^i want (.+)$", "make me %1" },
+		{ "^i need (.+)$", "make me %1" }, { "^make it higher$", "move it up 1" }, { "^raise it$", "move it up 1" },
+		{ "^make it lower$", "move it down 1" }, { "^lower it$", "move it down 1" },
+		{ "^turn it around$", "turn it 180" }, { "^wear it$", "put it on my head" },
+		{ "^put that (.+)$", "put it %1" }, { "^get rid of it$", "delete it" }, { "^do a spin$", "spin" },
+		{ "^start dancing$", "dance" }, { "^stop that$", "stop" },
+	}
+
+	-- turns one everyday clause into a command
+	local function clause(p, text)
+		text = trim(text:lower()):gsub("[%.!%?]+$", "")
+		for _, lead in ipairs({ "and ", "also ", "maybe ", "just ", "i want you to ", "i need you to ", "go ahead and ",
+			"can you ", "could you ", "please " }) do
+			if text:sub(1, #lead) == lead then text = text:sub(#lead + 1) end
+		end
+		for _, tail in ipairs({ " real quick", " for me", " please", " right now", " now" }) do
+			if #text > #tail and text:sub(-#tail) == tail and not text:find("^say ") then text = text:sub(1, -#tail - 1) end
+		end
+		if lastPlayer[p.UserId] then
+			local name = lastPlayer[p.UserId]:lower()
+			for _, word in ipairs({ "him", "her", "them" }) do
+				text = text:gsub("%f[%a]" .. word .. "%f[%A]", name)
+			end
+		end
+		for _, rule in ipairs(PHRASES) do
+			local result, count = text:gsub(rule[1], rule[2])
+			if count > 0 then text = result break end
+		end
+		local body, number = text:match("^(.-) (%d+) times$")
+		if text:sub(-6) == " twice" then body, number = text:sub(1, -7), 2 end
+		if text:sub(-12) == " three times" then body, number = text:sub(1, -13), 3 end
+		if body and not body:find("^repeat") and not body:find("^jump$") then text = "repeat " .. number .. " " .. body end
+		return text
+	end
+
+	local function understand(p, low)
+		for _, start in ipairs({ "macro ", "pick ", "8ball ", "say ", "remind ", "remember ", "tell me when " }) do
+			if low:sub(1, #start) == start then return nil end
+		end
+		if low:find("^make me ") or low:find("^give me ") or low:find("^i want a") then
+			-- only split off a following instruction, never the item's own name
+			local item, rest = low:match("^(.-) and (put .+)$")
+			if item then return clause(p, item) .. " then " .. clause(p, rest) end
+			return clause(p, low)
+		end
+		local parts = {}
+		local text = low:gsub(" and then ", "\n"):gsub(" then ", "\n"):gsub(" and ", "\n"):gsub(", ", "\n")
+		for part in text:gmatch("[^\n]+") do table.insert(parts, clause(p, part)) end
+		if #parts == 1 then return parts[1] end
+		for _, part in ipairs(parts) do
+			if not isKnown(part) then return nil end
+		end
+		return table.concat(parts, " then "), parts
+	end
+
+	local function direction(root, position)
+		local offset = root.CFrame:PointToObjectSpace(position)
+		if math.abs(offset.Z) > math.abs(offset.X) then return offset.Z < 0 and "in front of me" or "behind me" end
+		return offset.X < 0 and "to my left" or "to my right"
+	end
+
+	ENV.JarvisExtra = function(p, low, cmd, tell, findPlayer, run)
+		local root = getRoot()
+
+		-- remember who was talked about, for "him", "her" and "them"
+		for _, other in ipairs(Players:GetPlayers()) do
+			if other ~= p and (low:find(other.Name:lower(), 1, true) or low:find(other.DisplayName:lower(), 1, true)) then
+				lastPlayer[p.UserId] = other.Name
+			end
+		end
+
+		-- memory
+		local key, value = low:match("^remember my (.-) is (.+)$")
+		if key then
+			mine(p)[key] = value
+			save()
+			tell(p, "I will remember your " .. key .. ".")
+			return true
+		end
+		key = low:match("^what is my (.+)$") or low:match("^what's my (.+)$")
+		if key then
+			key = key:gsub("%?$", "")
+			tell(p, mine(p)[key] and ("Your " .. key .. " is " .. mine(p)[key] .. ".") or "You have not told me that yet.")
+			return true
+		end
+		if low == "what do you remember" then
+			local list = {}
+			for name, v in pairs(mine(p)) do table.insert(list, name .. ": " .. v) end
+			tell(p, #list > 0 and table.concat(list, ", ") or "Nothing about you yet.")
+			return true
+		end
+		if low == "forget me" then
+			memory[tostring(p.UserId)] = nil
+			save()
+			tell(p, "Forgotten.")
+			return true
+		end
+
+		if low == "dance with me" then
+			local theirs, me, h = getRoot(p), getRoot(), getHumanoid()
+			if p == LocalPlayer or not (theirs and me and h) then
+				run(p, "dance")
+				return true
+			end
+			local beside = (theirs.CFrame * CFrame.new(4.5, 0, 0)).Position
+			h:MoveTo(beside)
+			local deadline = os.clock() + 6
+			while os.clock() < deadline and ((beside - me.Position) * Vector3.new(1, 0, 1)).Magnitude > 2 do task.wait(0.1) end
+			me.CFrame = CFrame.new(me.Position) * theirs.CFrame.Rotation
+			-- join the same built-in dance if they are already doing one
+			local dances = { ["182435998"] = 1, ["182436842"] = 2, ["182436935"] = 3,
+				["507771019"] = 1, ["507776043"] = 2, ["507777268"] = 3 }
+			local choice = 1
+			local humanoid = getHumanoid(p)
+			local animator = humanoid and humanoid:FindFirstChildOfClass("Animator")
+			for _, track in ipairs(animator and animator:GetPlayingAnimationTracks() or {}) do
+				local id = track.Animation and track.Animation.AnimationId:match("%d+$")
+				if id and dances[id] then choice = dances[id] end
+			end
+			run(p, "dance " .. choice)
+			return true
+		end
+
+		-- awareness
+		if low == "who is closest" or low == "who is farthest" then
+			local best, far = nil, low == "who is farthest"
+			local bestDistance = far and 0 or math.huge
+			for _, other in ipairs(Players:GetPlayers()) do
+				local theirs = other ~= LocalPlayer and getRoot(other)
+				if theirs and root then
+					local d = (theirs.Position - root.Position).Magnitude
+					if (far and d > bestDistance) or (not far and d < bestDistance) then best, bestDistance = other, d end
+				end
+			end
+			if best then lastPlayer[p.UserId] = best.Name end
+			tell(p, best and (best.DisplayName .. ", " .. math.floor(bestDistance) .. " studs away.") or "I see nobody.")
+			return true
+		end
+		local who = low:match("^where is (.+)$") or low:match("^where's (.+)$")
+		if who then
+			local other = findPlayer((who:gsub("%?$", "")))
+			local theirs = other and getRoot(other)
+			if theirs and root then
+				lastPlayer[p.UserId] = other.Name
+				tell(p, other.DisplayName .. " is " .. math.floor((theirs.Position - root.Position).Magnitude)
+					.. " studs away, " .. direction(root, theirs.Position) .. ".")
+			else
+				tell(p, "I cannot see that player.")
+			end
+			return true
+		end
+		if low == "what are you holding" or low == "status" or low == "status report" then
+			local h = getHumanoid()
+			local tool = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Tool")
+			local text = tool and ("Holding " .. tool.Name) or "Holding nothing"
+			if low ~= "what are you holding" and h then
+				text ..= string.format(". Health %d, speed %d, %d players here", math.floor(h.Health), math.floor(h.WalkSpeed), #Players:GetPlayers())
+			end
+			tell(p, text .. ".")
+			return true
+		end
+
+		-- watchers
+		local name, event = low:match("^tell me when (.-) (joins)$")
+		if not name then name, event = low:match("^tell me when (.-) (leaves)$") end
+		if name then
+			if #watches >= 20 then tell(p, "I am watching enough already.") return true end
+			table.insert(watches, { name = name, event = event, who = p, tell = tell })
+			tell(p, "I will tell you.")
+			return true
+		end
+
+		-- whole sentences
+		local command, parts = understand(p, low)
+		if command and command ~= low then
+			if parts then
+				tell(p, "Plan: " .. table.concat(parts, ", then ") .. ".")
+			end
+			run(p, command)
+			return true
+		end
+
+		return previous and previous(p, low, cmd, tell, findPlayer, run) or false
+	end
+
+	ENV.JarvisSuggest = function(low)
+		local first = low:match("^%S+") or ""
+		for _, start in ipairs(KNOWN) do
+			local word = trim(start)
+			if #first >= 3 and word:sub(1, 3) == first:sub(1, 3) then
+				return "I did not catch that. Did you mean " .. word .. "?"
+			end
+		end
+		return "I did not understand. Say Jarvis help."
+	end
+
+	local function announce(player, event)
+		for i = #watches, 1, -1 do
+			local watch = watches[i]
+			local wanted = watch.name
+			if watch.event == event and (player.Name:lower():find(wanted, 1, true)
+				or player.DisplayName:lower():find(wanted, 1, true)) then
+				table.remove(watches, i)
+				watch.tell(watch.who, player.DisplayName .. (event == "joins" and " joined." or " left."))
+			end
+		end
+	end
+	keep(Players.PlayerAdded, function(player) announce(player, "joins") end)
+	keep(Players.PlayerRemoving, function(player) announce(player, "leaves") end)
+end)()
+
+-- switch to Christmas once, even if an older saved theme was restored
+if writefile and not (isfile and isfile("NEXUS_christmas.txt")) then
+	Library:SetTheme("Christmas")
+	pcall(writefile, "NEXUS_christmas.txt", "1")
+end
